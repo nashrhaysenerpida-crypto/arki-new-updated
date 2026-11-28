@@ -3,12 +3,24 @@
 ;  PHASE 0 : Title screen + OPTION MODE + Batcave cutscene
 ;  STEP 2  : scrolling street + Batman run (A/S or arrows, ESC)
 ;  STEP 3  : 1v1 DUEL vs THE JOKER, best of 3 rounds (walk right to start it)
-;            the Joker FIRES A GUN (muzzle flash + bullet); when Batman is shot
-;            down he flies back, tumbles and lies on the ground (death animation)
+;            the Joker FIRES A GUN (muzzle flash + bullet + gunshot sound); when
+;            Batman is shot down he flies back, tumbles and lies on the ground
+;            the Joker is HARD TO KILL: lots of health (more every round), super
+;            armor, dashes back from Batman's blows, and he switches weapons
+;            (pistol / tommy gun burst / shotgun blast / lobbed BOMB) - own sounds
+;  X key   : Batman ROLLS forward and then CRAWLS (hold X) - pistol and tommy gun
+;            bullets fly over him while he crawls (sprites: CRAWL.BIN, optional)
+;  JOKER JUMPS: when Batman swings at him (or throws a batarang) he may leap away or over Batman
+;            and land in a new place (he can not be hurt in the air)
+;  SPACE   : Batman JUMPS (move with the arrows, L = batarang, K = bomb in the air;
+;            sprites: JUMP.BIN, optional)
 ;  TASM 5.1  |  VGA mode 13h (320x200, 256 colors)
 ;
 ;  Needs in the same folder:  ALFRED.INC  (assembled in)
 ;                             TITLE.BIN   (loaded at run time)
+;                             SFX.BIN     (voices + gun sounds, Sound Blaster; optional)
+;                             CRAWL.BIN   (roll + crawl pictures for the X key; optional)
+;                             JUMP.BIN    (jump pictures for the SPACE key; optional)
 ;
 ;  Title:  UP/DOWN = choose, ENTER/SPACE = select, ESC = quit
 ;  Option: UP/DOWN = choose, LEFT/RIGHT/ENTER = change, ESC = back
@@ -209,14 +221,29 @@ k_k      db 0                   ; W = jump kick
 thr_cd   dw 0                   ; frames to wait before the next batarang in the air
 k_d      db 0                   ; L = batarang (ITEM)
 MAXBAR   EQU 8                  ; how many batarangs can be in the air at once
+MAXBUL   EQU 4                  ; how many of the Joker's projectiles can be in the air at once
+CR_W     EQU 92                 ; CRAWL.BIN: every picture is 92 x 48, 0 = transparent
+CR_H     EQU 48
+CR_N     EQU 10                 ; 10 pictures: 0-7 roll forward, 8-9 crawling
+CR_BYTES EQU CR_N*CR_W*CR_H     ; 44160
+CR_PARAS EQU (CR_BYTES+15)/16
+JP_W     EQU 64                 ; JUMP.BIN: every picture is 64 x 64, 0 = transparent
+JP_H     EQU 64
+JP_AX    EQU 36                 ; JUMP.BIN: column of his body inside every picture
+JP_N     EQU 7                  ; 7 pictures: take-off, rise, rise, apex, fall, fall, landing
+JP_BYTES EQU JP_N*JP_W*JP_H     ; 28672
+JP_PARAS EQU (JP_BYTES+15)/16
 bar_on   dw MAXBAR dup(0)       ; batarang slot in the air? (one word per slot)
 bar_dir  dw MAXBAR dup(0)
 bar_x    dw MAXBAR dup(0)       ; world x of its left edge
 bar_y    dw MAXBAR dup(0)       ; screen y of its top edge
 bar_t    dw MAXBAR dup(0)
-k_i      db 0                   ; I = bomb
+k_i      db 0                   ; K = bomb
+k_x      db 0                   ; X = roll / crawl
+k_sp     db 0                   ; SPACE = jump
 bomb_cd  dw 0                   ; frames to wait before the next bomb
-MAXBOMB  EQU 3                  ; bombs on screen at once
+MAXBOMB  EQU 5                  ; bombs on screen at once: slots 0-2 = Batman's, 3-4 = the Joker's
+BATBOMB  EQU 3                  ; slots Batman may use
 bomb_st  dw MAXBOMB dup(0)      ; 0 free, 1 flying, 2 fuse burning, 3 exploding
 bomb_x   dw MAXBOMB dup(0)      ; world x of its left edge
 bomb_y   dw MAXBOMB dup(0)      ; screen y of its top edge
@@ -258,6 +285,25 @@ hp       dw 0                   ; health bar height
 fight_on db 0                   ; 1 = the duel has started
 fphase   db 0                   ; 0 intro, 1 fighting, 2 round over, 3 match over
 f_timer  dw 0                   ; frames left in the current phase
+fight_len dw 0                  ; banner switches to FIGHT! when f_timer drops to this (set in ResetRound)
+; ---- voice clips (Sound Blaster) ----
+fnamesfx db "SFX.BIN",0
+fnamecr  db "CRAWL.BIN",0
+crawl_seg dw 0                  ; segment of the crawl pictures (0 = CRAWL.BIN not loaded: X does nothing)
+fnamejp  db "JUMP.BIN",0
+jump_seg dw 0                   ; segment of the jump pictures (0 = JUMP.BIN not loaded: SPACE does nothing)
+sp_lock  db 0                   ; 1 = SPACE was used for a jump and is still held (no bunny hopping)
+ju_tab   db 3,8,13,18,22,27     ; jump picture n is shown while act_t < ju_tab[n] (last picture: the rest)
+sfx_ok   db 0                   ; 1 = Sound Blaster found and SFX.BIN loaded
+sfx_on   db 0                   ; 1 = a clip is playing
+sfx_pend db 0                   ; 1 = play the ROUND n voice on the next intro frame
+sfx_end  dw 0                   ; BIOS tick when the playing clip ends
+sfx_alloc dw 0                  ; DOS block of the DMA buffer
+dma_seg  dw 0                   ; segment of the buffer (never crosses a 64K page)
+sfx_tc   db 0                   ; DSP time constant of the clip being played
+sfx_tk   dw 0                   ; length of the clip in BIOS ticks
+win_seq  db 0                   ; 1 = VICTORY music playing, then the YOU WIN voice follows
+sfx_tab  dw 85 dup(0)           ; 17 clips x 5 words: offset lo, offset hi, length, time constant, ticks
 f_round  db 1                   ; round 1..3
 bwins    db 0                   ; rounds won by Batman
 ewins    db 0                   ; rounds won by the Joker
@@ -266,12 +312,22 @@ fcam     dw 0                   ; camera is locked here during the duel
 frozen   db 0                   ; 1 = Batman cannot be controlled this frame
 fexit    db 0                   ; 1 = leave the game
 e_x      dw 0                   ; Joker world x (centre)
-e_hp     dw 0                   ; Joker health (same size as the tube)
+e_hp     dw 0                   ; Joker health (this round)
+e_maxhp  dw 0                   ; his health at the start of the round (the bar is e_hp / e_maxhp)
+e_weap   db 0                   ; weapon in his hand: 0 pistol, 1 tommy gun, 2 shotgun
+e_burst  dw 0                   ; tommy gun: bullets still to come in this burst
+e_bgap   dw 0                   ; tommy gun: frames until the next bullet of the burst
+e_hits   db 0                   ; hits taken since he last staggered (super armor)
+e_hf     dw 0                   ; frames of white flash after a hit
+e_dcd    dw 0                   ; frames before he may dash back again
+e_fl     dw 0                   ; frames of muzzle flash left
 e_dir    db 1                   ; 0 = Joker faces right, 1 = faces left
-e_st     db 0                   ; 0 walk/idle, 1 wind-up, 2 strike, 3 hurt, 4 KO
+e_st     db 0                   ; 0 walk/idle, 1 wind-up, 2 strike, 3 hurt, 4 KO, 5 dash back, 6 jump
 e_tm     dw 0                   ; frames in the current state
 e_wait     dw 0                   ; frames before he may attack again
 e_walk   dw 0                   ; walk animation counter
+e_jy     dw 0                   ; Joker jump: height above the ground
+e_jvx    dw 0                   ; Joker jump: sideways speed (negative = left)
 binv     dw 0                   ; Batman blink / invulnerable frames after a hit
 kick_hit db 0                   ; this kick already hit
 jsx      dw 0                   ; screen x of the figure being drawn
@@ -282,9 +338,23 @@ js_h     dw 0
 js_flip  db 0
 js_flash db 0                   ; 0 = normal colors, else every pixel in this color
 js_off   dw 0
-bul_on   db 0                   ; 1 = the Joker's bullet is flying
-bul_dir  db 0                   ; 0 = flies right, 1 = flies left
-bul_x    dw 0                   ; bullet world x (its head)
+bul_on   dw MAXBUL dup(0)       ; 0 = free slot, else 1 pistol bullet, 2 tommy gun bullet, 3 shotgun blast
+bul_dir  dw MAXBUL dup(0)       ; 0 = flies right, 1 = flies left
+bul_x    dw MAXBUL dup(0)       ; world x of its head
+bul_life dw MAXBUL dup(0)       ; frames it can still fly (the shotgun blast has a short range)
+; ---- the Joker's weapons / difficulty tables (0 = pistol, 1 = tommy gun, 2 = shotgun, 3 = bomb) ----
+jhp      dw 37,37,37            ; his health in round 1, 2, 3  (original size = TUBE_H = 37)
+wrange   dw 140,160,90,150       ; distance he stops at and shoots from
+wwind    dw 14,12,18,16         ; wind-up (warning) frames before the shot
+wstrike  dw 8,16,10,10          ; frames the strike lasts (the tommy gun needs time for 3 bullets)
+bspd     dw 9,12,8              ; projectile speed, pixels per frame
+bdmg     dw 4,3,8,6             ; damage to Batman: pistol, tommy, shotgun, bomb (NORMAL; HARD adds 2 per hit)
+wpick    db 0,0,1,3, 0,1,2,3, 1,2,3,3   ; weapon draw: 4 entries per round (round 1, 2, 3)
+sPistol  db "PISTOL",0
+sTommy   db "TOMMY GUN",0
+sShotgun db "SHOTGUN",0
+sBomb    db "BOMB",0
+wname    dw offset sPistol,offset sTommy,offset sShotgun,offset sBomb
 bk_t     dw 0                   ; frames since Batman was shot down
 sFight   db "FIGHT!",0
 sKO      db "K.O.",0
@@ -458,7 +528,7 @@ start:
     mov ds,ax
 
     ; shrink our memory block, then allocate a 64000-byte buffer
-    mov bx,1000h
+    mov bx,0F40h                ; image is 3894 paragraphs (was 1000h = wasted 200)
     mov ah,4Ah                  ; ES = PSP at program start
     int 21h
     mov bx,0FA0h                ; 4000 paragraphs = 64000 bytes
@@ -602,7 +672,7 @@ no_mem:
 
 ; ============================================================
 ;  STARTGAME - Phase 1: scrolling street, Batman runs
-;  A / S or LEFT / RIGHT = move, J = punch, W = jump kick, L = batarang (also in the air), I = bomb, ESC = leave
+;  A / S or LEFT / RIGHT = move, J = punch, W = jump kick, L = batarang (also in the air), K = bomb, ESC = leave
 ;  Needs STAGE.BIN + STAGE.INC (street 1600x200 + sprite atlas)
 ; ============================================================
 SPEED     EQU 8                 ; pixels per frame (bigger = faster)
@@ -614,13 +684,21 @@ MIN_SX    EQU 30                ; Batman cannot walk left of this screen x
 MAX_WX    EQU WORLD_W-30
 ANIM_RATE EQU 1                 ; frames per animation step (bigger = slower)
 PUNCH_LEN EQU 14                ; frames the punch lasts
+CR_ROLLF  EQU 8                 ; X: frames of the forward roll (8 pictures x 2 frames)
+CR_RSPD   EQU 8                 ; X: pixels per frame while he rolls
+CR_SPD    EQU 8                 ; X: pixels per frame while he crawls (hold X + arrow / A / S)  (was 2 = slow motion)
+CR_ANIM   EQU 2                 ; X: frames per crawl picture (was 8 = slow motion, smaller = faster legs; 96 must divide by it)
+JU_LEN    EQU 18                ; SPACE: frames of one jump (bigger = floatier)
+JU_HGT    EQU 56                ; SPACE: jump height in pixels
+JU_H4     EQU JU_HGT*4
+JU_SPEED  EQU 5                 ; SPACE: pixels per frame sideways in the air (arrow / A / S)
 JK_LEN    EQU 12                ; frames the jump kick lasts
 JK_H4     EQU 80                ; 4 x jump height (20 pixels)
 JK_SPEED  EQU 8                 ; pixels per frame while jump kicking (8 x 12 frames = about 96 pixels in total)
 THROW_LEN EQU 6                ; frames of the throwing pose
 BOMB_VX    EQU 5                ; bomb sideways pixels per frame
 BOMB_GROUND EQU 172             ; screen y where the bomb lands (top edge)
-BOMB_CD    EQU 6                ; frames between bombs while holding I
+BOMB_CD    EQU 6                ; frames between bombs while holding K
 FUSE_LEN   EQU 12               ; frames the fuse burns after landing
 BLAST_LEN  EQU 8                ; frames the explosion lasts
 AIR_CD    EQU 3                 ; frames between batarangs while holding L in the air
@@ -638,6 +716,16 @@ BOMB_DMG    EQU 8
 PUNCH_REACH EQU 62
 KICK_REACH  EQU 72
 BOMB_REACH  EQU 46
+KO_LEN      EQU 100             ; frames the K.O. banner stays (no sound card)
+KO_GAP      EQU 20              ; with sound: pause after the K.O. voice (smaller = shorter)
+ROUND_LEN   EQU 24              ; frames the "ROUND n" banner stays (smaller = shorter)
+FIGHT_LEN   EQU 16              ; frames the "FIGHT!" banner stays (smaller = shorter)
+SND_GAP     EQU 6               ; with sound: frames to linger after each voice clip
+SB_BASE     EQU 220h            ; Sound Blaster base port (DOSBox default)
+SFX_BUF     EQU 14032           ; biggest voice clip in SFX.BIN, rounded up to 16
+SFX_PARAS   EQU SFX_BUF/16
+FACE_GAP    EQU 90              ; round start: Joker stands this far in front of Batman (face to face)
+FACE_BX     EQU 120             ; round 2/3: Batman's screen x at the start of the round
 E_SPEED     EQU 3               ; Joker walking speed
 E_RANGE     EQU 140             ; he stops and shoots from this distance
 E_WIND      EQU 14              ; wind-up frames (the warning)
@@ -653,6 +741,22 @@ BUL_HIT     EQU 14              ; bullet hits Batman when this close (x)
 BUL_OFS     EQU 22              ; muzzle distance from the Joker's centre
 BUL_Y       EQU 139             ; bullet screen y (gun height: 180-JOK_H+GUN_ROW-1)
 FLASH_LEN   EQU 6               ; frames the muzzle flash is shown
+; ---- hard-to-kill Joker (his health per round is in the jhp table) ----
+ARM_HITS    EQU 3               ; super armor: a blow only makes him stagger on every 3rd hit
+DODGE_LEN   EQU 8               ; frames of his dash back (nothing can hurt him meanwhile)
+DODGE_SPD   EQU 7               ; pixels per frame of that dash
+DODGE_CD    EQU 70              ; frames before he may dash back again
+JD_LEN      EQU 22              ; Joker jump: frames in the air (bigger = floatier)
+JD_HGT      EQU 48              ; Joker jump: height in pixels
+JD_H4       EQU JD_HGT*4
+JD_SPD      EQU 5               ; Joker jump: pixels per frame sideways (5 x 22 = about 110 pixels)
+JD_CD       EQU 45              ; frames before he may jump again
+BURST_GAP   EQU 5               ; tommy gun: frames between the bullets of one burst
+SHOT_LIFE   EQU 13              ; shotgun blast: frames it flies (short range)
+BAR_W       EQU 111             ; width of his health bar in pixels
+JB_AIR      EQU 16              ; frames his bomb is in the air (it is thrown to land on Batman)
+JB_Y        EQU 126             ; screen y where his bomb leaves his hand
+JB_JUMP     EQU 12              ; Batman jumping this high is safe from the blast
 DK_HOLD     EQU 5               ; frames each death pose is shown
 DK_EDGE     EQU 70              ; keeps the flying Batman on screen
 
@@ -662,13 +766,16 @@ StartGame proc near
     mov es,ax
     mov ah,49h
     int 21h
+    call SoundInit              ; Sound Blaster + SFX.BIN first, before the big pictures use the memory
     call LoadStage
     jc sg_nofile
+    call LoadCrawl              ; roll / crawl pictures (silently skipped when missing)
+    call LoadJump               ; jump pictures (silently skipped when missing)
     call UseGamePal
     call UseJokerSprPal         ; palette slots 48.. for the Joker sprite
     mov word ptr [drawseg],0A000h
-    mov word ptr [cam_x],0
-    mov word ptr [wx],START_WX
+    mov word ptr [cam_x],FIGHT_WX-CAM_LEAD   ; skip the street run: start right at the Joker's arena
+    mov word ptr [wx],FIGHT_WX
     mov byte ptr [bat_dir],0
     mov byte ptr [anim_f],0
     mov byte ptr [anim_t],0
@@ -700,8 +807,11 @@ sg_clb:
     jb sg_clb
     pop si
     mov byte ptr [k_i],0
+    mov byte ptr [k_x],0
+    mov byte ptr [k_sp],0
+    mov byte ptr [sp_lock],0
     mov byte ptr [fight_on],0
-    mov byte ptr [bul_on],0
+    call ClearBullets
     mov word ptr [bk_t],0
     mov byte ptr [fphase],0
     mov byte ptr [fexit],0
@@ -713,6 +823,7 @@ sg_clb:
     mov word ptr [jofs],0
     mov word ptr [ofs_y],0
     call InstallKbd
+    call FightTick              ; start the duel now, so ROUND 1 and the Joker show from the first frame
     call RenderGame
     mov ax,[bufseg]
     call CopyBuf
@@ -745,9 +856,31 @@ sg_nk:
     mov word ptr [act_t],0
     jmp sg_act
 sg_ni:
-    cmp byte ptr [k_i],0        ; I = throw a bomb with the hand
-    je sg_noact
+    cmp byte ptr [k_i],0        ; K = throw a bomb with the hand
+    je sg_nx
     mov byte ptr [act],4
+    mov word ptr [act_t],0
+    jmp sg_act
+sg_nx:
+    cmp byte ptr [k_x],0        ; X = roll forward, then crawl while X is held
+    je sg_nsp
+    cmp word ptr [crawl_seg],0  ; CRAWL.BIN was loaded?
+    je sg_nsp
+    mov byte ptr [act],5
+    mov word ptr [act_t],0
+    jmp sg_act
+sg_nsp:
+    cmp byte ptr [k_sp],0       ; SPACE = jump
+    jne sg_sp1
+    mov byte ptr [sp_lock],0    ; SPACE is up: the next press may jump
+    jmp sg_noact
+sg_sp1:
+    cmp byte ptr [sp_lock],0    ; still the same press: no bunny hopping
+    jne sg_noact
+    cmp word ptr [jump_seg],0   ; JUMP.BIN was loaded?
+    je sg_noact
+    mov byte ptr [sp_lock],1
+    mov byte ptr [act],6
     mov word ptr [act_t],0
 sg_act:
     call DoAction
@@ -1030,10 +1163,18 @@ kb_7:
     jne kb_8
     mov [k_d],ah
 kb_8:
-    cmp bl,17h                  ; I = bomb
+    cmp bl,25h                  ; K = bomb
     jne kb_9
     mov [k_i],ah
 kb_9:
+    cmp bl,2Dh                  ; X = roll / crawl
+    jne kb_10
+    mov [k_x],ah
+kb_10:
+    cmp bl,39h                  ; SPACE = jump
+    jne kb_11
+    mov [k_sp],ah
+kb_11:
     mov al,20h                  ; end of interrupt
     out 20h,al
     pop ds
@@ -1055,6 +1196,8 @@ spb_find:
     jb spb_find
     jmp spb_x                   ; all slots busy
 spb_got:
+    mov al,10                   ; batarang sound
+    call PlaySfx
     mov ax,[wx]
     cmp byte ptr [bat_dir],0
     jne spb_l
@@ -1178,10 +1321,12 @@ sbm_find:
     cmp word ptr [bomb_st+si],0 ; look for a free slot
     je sbm_got
     add si,2
-    cmp si,MAXBOMB*2
+    cmp si,BATBOMB*2
     jb sbm_find
     jmp sbm_x                   ; all slots busy
 sbm_got:
+    mov al,11                   ; bomb throw sound
+    call PlaySfx
     mov ax,[wx]
     cmp byte ptr [bat_dir],0
     jne sbm_l
@@ -1228,6 +1373,8 @@ ubm_fuse:
     jb ubm_skip
     mov word ptr [bomb_st+si],3
     mov word ptr [bomb_t+si],0
+    mov al,12                   ; the bomb blows up
+    call PlaySfx
     jmp ubm_skip
 ubm_fly:
     mov ax,[bomb_x+si]
@@ -1432,12 +1579,21 @@ DoAction proc near
     push bx
     push dx
     mov byte ptr [moving],0
+    cmp byte ptr [act],6
+    je ju_go
+    cmp byte ptr [act],5
+    je cr_go
     cmp byte ptr [act],4
     je bt_go
     cmp byte ptr [act],3
     je dt_go
     cmp byte ptr [act],2
     je dj_go
+    cmp word ptr [act_t],0      ; punch: swish + thump on the first frame
+    jne pu_n
+    mov al,4
+    call PlaySfx
+pu_n:
     inc word ptr [act_t]        ; punch: stand still, count frames
     cmp word ptr [act_t],PUNCH_LEN
     jb da_ret
@@ -1467,6 +1623,18 @@ dt_n:
     mov word ptr [act_t],0
     jmp da_ret
 dj_go:
+    mov ax,[act_t]
+    or ax,ax
+    jnz dj_s1
+    mov al,6                    ; take-off: JUMP
+    call PlaySfx
+    jmp dj_snd
+dj_s1:
+    cmp ax,5
+    jne dj_snd
+    mov al,5                    ; leg out: KICK
+    call PlaySfx
+dj_snd:
     cmp word ptr [thr_cd],0     ; L in the air = throw a batarang
     je dj_cdok
     dec word ptr [thr_cd]
@@ -1477,7 +1645,7 @@ dj_cdok:
     call SpawnBarang
     mov word ptr [thr_cd],AIR_CD
 dj_nothrow:
-    cmp word ptr [bomb_cd],0    ; I in the air = throw a bomb
+    cmp word ptr [bomb_cd],0    ; K in the air = throw a bomb
     je dj_bok
     dec word ptr [bomb_cd]
     jmp dj_nobomb
@@ -1518,12 +1686,406 @@ dj_set:
     mov byte ptr [act],0
     mov word ptr [act_t],0
     mov word ptr [jofs],0
+    jmp da_ret
+cr_go:                          ; X: roll forward (act_t 0..CR_ROLLF-1), then crawl while X is held
+    cmp word ptr [act_t],0
+    jne cr_nt
+    mov al,[k_left]             ; turn to the arrow that is held
+    or al,[k_a]
+    jz cr_t1
+    mov byte ptr [bat_dir],1
+    jmp cr_snd
+cr_t1:
+    mov al,[k_right]
+    or al,[k_s]
+    jz cr_snd
+    mov byte ptr [bat_dir],0
+cr_snd:
+    mov al,6                    ; whoosh
+    call PlaySfx
+cr_nt:
+    cmp word ptr [act_t],CR_ROLLF
+    jae cr_crawl
+    mov bx,CR_RSPD              ; rolling: he shoots forward
+    call CrawlStep
+    inc word ptr [act_t]
+    jmp da_ret
+cr_crawl:
+    cmp byte ptr [k_x],0        ; X let go: stand up
+    je cr_end
+    mov al,[k_left]
+    or al,[k_a]
+    jz cr_c1
+    mov byte ptr [bat_dir],1    ; crawl left
+    mov bx,CR_SPD
+    call CrawlStep
+    jmp cr_inc
+cr_c1:
+    mov al,[k_right]
+    or al,[k_s]
+    jz cr_inc
+    mov byte ptr [bat_dir],0    ; crawl right
+    mov bx,CR_SPD
+    call CrawlStep
+cr_inc:
+    inc word ptr [act_t]
+    cmp word ptr [act_t],CR_ROLLF+96
+    jb da_ret
+    mov word ptr [act_t],CR_ROLLF   ; (keeps the crawl picture counter small)
+    jmp da_ret
+cr_end:
+    mov byte ptr [act],0
+    mov word ptr [act_t],0
+    jmp da_ret
+ju_go:                          ; SPACE: jump (act_t 0..JU_LEN-1), arrows move, L / K throw in the air
+    cmp byte ptr [k_sp],0
+    jne ju_k
+    mov byte ptr [sp_lock],0    ; SPACE let go: a new press may jump again after landing
+ju_k:
+    cmp word ptr [act_t],0
+    jne ju_nt
+    mov al,6                    ; take-off whoosh
+    call PlaySfx
+ju_nt:
+    mov al,[k_left]
+    or al,[k_a]
+    jz ju_r
+    mov byte ptr [bat_dir],1    ; steer left in the air
+    mov bx,JU_SPEED
+    call CrawlStep
+    jmp ju_thr
+ju_r:
+    mov al,[k_right]
+    or al,[k_s]
+    jz ju_thr
+    mov byte ptr [bat_dir],0    ; steer right in the air
+    mov bx,JU_SPEED
+    call CrawlStep
+ju_thr:
+    cmp word ptr [thr_cd],0     ; L in the air = throw a batarang
+    je ju_c1
+    dec word ptr [thr_cd]
+    jmp ju_nobar
+ju_c1:
+    cmp byte ptr [k_d],0
+    je ju_nobar
+    call SpawnBarang
+    mov word ptr [thr_cd],AIR_CD
+ju_nobar:
+    cmp word ptr [bomb_cd],0    ; K in the air = throw a bomb
+    je ju_c2
+    dec word ptr [bomb_cd]
+    jmp ju_nobomb
+ju_c2:
+    cmp byte ptr [k_i],0
+    je ju_nobomb
+    call SpawnBomb
+    mov word ptr [bomb_cd],BOMB_CD
+ju_nobomb:
+    mov ax,[act_t]              ; height = 4*H*t*(L-t) / (L*L)
+    mov bx,JU_LEN
+    sub bx,ax
+    mul bx
+    mov bx,JU_H4
+    mul bx
+    mov bx,JU_LEN*JU_LEN
+    xor dx,dx
+    div bx
+    mov [jofs],ax
+    inc word ptr [act_t]
+    cmp word ptr [act_t],JU_LEN
+    jb da_ret
+    mov byte ptr [act],0
+    mov word ptr [act_t],0
+    mov word ptr [jofs],0
 da_ret:
     pop dx
     pop bx
     pop ax
     ret
 DoAction endp
+
+; ---- BX pixels forward in the direction Batman faces (same limits as walking) ----
+CrawlStep proc near
+    push ax
+    mov ax,[wx]
+    cmp byte ptr [bat_dir],0
+    jne cst_l
+    add ax,bx
+    cmp ax,MAX_WX
+    jbe cst_set
+    mov ax,MAX_WX
+    jmp cst_set
+cst_l:
+    sub ax,bx
+    cmp ax,MIN_SX
+    jge cst_set
+    mov ax,MIN_SX
+cst_set:
+    mov [wx],ax
+    pop ax
+    ret
+CrawlStep endp
+
+; ---- read CRAWL.BIN into its own memory block (crawl_seg stays 0 if anything fails) ----
+LoadCrawl proc near
+    pusha
+    push es
+    mov word ptr [crawl_seg],0
+    mov bx,CR_PARAS
+    mov ah,48h
+    int 21h
+    jc lc_x                     ; not enough memory: X does nothing
+    mov [crawl_seg],ax
+    mov dx,offset fnamecr
+    mov ax,3D00h
+    int 21h
+    jc lc_free
+    mov bx,ax                   ; file handle
+    push ds
+    mov ax,[crawl_seg]
+    mov ds,ax
+    xor dx,dx
+    mov cx,CR_BYTES
+    mov ah,3Fh
+    int 21h
+    pop ds
+    pushf
+    push ax
+    mov ah,3Eh                  ; close the file
+    int 21h
+    pop ax
+    popf
+    jc lc_free
+    cmp ax,CR_BYTES
+    je lc_x
+lc_free:
+    mov ax,[crawl_seg]
+    mov es,ax
+    mov ah,49h
+    int 21h
+    mov word ptr [crawl_seg],0
+lc_x:
+    pop es
+    popa
+    ret
+LoadCrawl endp
+
+; ---- read JUMP.BIN into its own memory block (jump_seg stays 0 if anything fails) ----
+LoadJump proc near
+    pusha
+    push es
+    mov word ptr [jump_seg],0
+    mov bx,JP_PARAS
+    mov ah,48h
+    int 21h
+    jc lj_x                     ; not enough memory: SPACE does nothing
+    mov [jump_seg],ax
+    mov dx,offset fnamejp
+    mov ax,3D00h
+    int 21h
+    jc lj_free
+    mov bx,ax                   ; file handle
+    push ds
+    mov ax,[jump_seg]
+    mov ds,ax
+    xor dx,dx
+    mov cx,JP_BYTES
+    mov ah,3Fh
+    int 21h
+    pop ds
+    pushf
+    push ax
+    mov ah,3Eh                  ; close the file
+    int 21h
+    pop ax
+    popf
+    jc lj_free
+    cmp ax,JP_BYTES
+    je lj_x
+lj_free:
+    mov ax,[jump_seg]
+    mov es,ax
+    mov ah,49h
+    int 21h
+    mov word ptr [jump_seg],0
+lj_x:
+    pop es
+    popa
+    ret
+LoadJump endp
+
+; ---- Batman jumping: AX = his screen x, DL = 1 when he faces left;
+;      the picture follows act_t, the lift is [jofs] ----
+DrawJump proc near
+    pusha
+    xor bx,bx
+    mov cx,[act_t]
+dju_f:
+    cmp bx,6
+    jae dju_d
+    mov si,bx
+    cmp cl,[ju_tab+si]
+    jb dju_d
+    inc bx
+    jmp dju_f
+dju_d:                          ; bx = picture 0..6
+    mov cx,ax
+    sub cx,JP_AX                ; left edge of the picture when he faces right
+    mov byte ptr [js_flip],0
+    or dl,dl
+    jz dju_p
+    mov byte ptr [js_flip],1    ; facing left: mirrored, first pixel at the right edge
+    add cx,JP_AX                ; (the body column lands on his x again)
+    add cx,JP_AX
+dju_p:
+    mov [js_sx],cx
+    mov ax,180-JP_H             ; feet on the ground line ...
+    sub ax,[jofs]               ; ... minus the height of the jump
+    mov [js_y],ax
+    mov ax,bx
+    call DrawJumpSpr
+    popa
+    ret
+DrawJump endp
+
+; ---- paint picture AX of JUMP.BIN into the back buffer
+;      [js_sx] = screen x of the first pixel of each row, [js_y] = top row, [js_flip] ----
+DrawJumpSpr proc near
+    pusha
+    push ds
+    push es
+    cld
+    mov bx,JP_W*JP_H
+    mul bx                      ; ax = offset of the picture
+    mov si,ax
+    mov bx,[js_sx]
+    mov dx,[js_y]
+    mov di,dx
+    shl di,6
+    shl dx,8
+    add di,dx                   ; di = y*320
+    mov bp,1
+    cmp byte ptr [js_flip],0
+    je djs_go
+    mov bp,-1
+djs_go:
+    mov ax,[bufseg]
+    mov es,ax
+    mov ds,[jump_seg]           ; from here on DS = the pictures (no variables)
+    mov dx,JP_H
+djs_row:
+    push bx
+    push di
+    mov cx,JP_W
+djs_px:
+    lodsb
+    or al,al
+    jz djs_skip
+    cmp bx,320
+    jae djs_skip                ; off screen (also catches negative x)
+    mov es:[di+bx],al
+djs_skip:
+    add bx,bp
+    loop djs_px
+    pop di
+    pop bx
+    add di,320
+    dec dx
+    jnz djs_row
+    pop es
+    pop ds
+    popa
+    ret
+DrawJumpSpr endp
+
+; ---- Batman rolling / crawling: AX = his screen x, DL = 1 when he faces left ----
+DrawCrawl proc near
+    pusha
+    mov bx,[act_t]
+    cmp bx,CR_ROLLF
+    jae dcr_c
+    nop                         ; roll: 1 frame per picture (pictures 0-7)
+    jmp dcr_f
+dcr_c:
+    sub bx,CR_ROLLF             ; crawl: a new picture every CR_ANIM frames
+    push ax                     ; (AX = screen x and DL = facing must survive the division)
+    push dx
+    mov ax,bx
+    xor dx,dx
+    mov cx,CR_ANIM
+    div cx
+    mov bx,ax
+    pop dx
+    pop ax
+    and bx,1
+    add bx,8                    ; crawl: pictures 8 / 9
+dcr_f:
+    mov cx,ax
+    sub cx,CR_W/2               ; left edge of the picture when he faces right
+    mov byte ptr [js_flip],0
+    or dl,dl
+    jz dcr_p
+    mov byte ptr [js_flip],1    ; facing left: mirrored, first pixel at the right edge
+    add cx,CR_W-1
+dcr_p:
+    mov [js_sx],cx
+    mov word ptr [js_y],180-CR_H    ; bottom of the picture on the ground line
+    mov ax,bx
+    call DrawCrawlSpr
+    popa
+    ret
+DrawCrawl endp
+
+; ---- paint picture AX of CRAWL.BIN into the back buffer
+;      [js_sx] = screen x of the first pixel of each row, [js_y] = top row, [js_flip] ----
+DrawCrawlSpr proc near
+    pusha
+    push ds
+    push es
+    cld
+    mov bx,CR_W*CR_H
+    mul bx                      ; ax = offset of the picture
+    mov si,ax
+    mov bx,[js_sx]
+    mov dx,[js_y]
+    mov di,dx
+    shl di,6
+    shl dx,8
+    add di,dx                   ; di = y*320
+    mov bp,1
+    cmp byte ptr [js_flip],0
+    je dcs_go
+    mov bp,-1
+dcs_go:
+    mov ax,[bufseg]
+    mov es,ax
+    mov ds,[crawl_seg]          ; from here on DS = the pictures (no variables)
+    mov dx,CR_H
+dcs_row:
+    push bx
+    push di
+    mov cx,CR_W
+dcs_px:
+    lodsb
+    or al,al
+    jz dcs_skip
+    cmp bx,320
+    jae dcs_skip                ; off screen (also catches negative x)
+    mov es:[di+bx],al
+dcs_skip:
+    add bx,bp
+    loop dcs_px
+    pop di
+    pop bx
+    add di,320
+    dec dx
+    jnz dcs_row
+    pop es
+    pop ds
+    popa
+    ret
+DrawCrawlSpr endp
 
 ; ---- which sprite for the current punch / jump kick frame (BX) ----
 ActionSprite proc near
@@ -1599,6 +2161,16 @@ rg_alive:
     test byte ptr [binv],2      ; blink while he is protected after a hit
     jnz rg_after
 rg_draw:
+    cmp byte ptr [act],6        ; SPACE: jumping picture from JUMP.BIN
+    jne rg_atj
+    call DrawJump
+    jmp rg_after
+rg_atj:
+    cmp byte ptr [act],5        ; X: rolling / crawling picture from CRAWL.BIN
+    jne rg_atl
+    call DrawCrawl
+    jmp rg_after
+rg_atl:
     call DrawAtlasSpr
 rg_after:
     mov word ptr [ofs_y],0
@@ -1800,6 +2372,232 @@ scr_l:
 DrawScore endp
 
 ; ============================================================
+;  VOICE CLIPS  -  Sound Blaster 8-bit DMA (SFX.BIN)
+;  clips: 0-2 = ROUND 1..3, 3 = FIGHT!, 4 = PUNCH, 5 = KICK, 6 = JUMP,
+;         7 = K.O., 8 = VICTORY music, 9 = YOU LOSE, 10 = BATARANG, 11 = BOMB throw, 12 = EXPLOSION,
+;         13 = YOU WIN voice (plays right after the VICTORY music),
+;         14 = JOKER PISTOL shot, 15 = JOKER TOMMY GUN bullet, 16 = JOKER SHOTGUN blast
+; ============================================================
+
+; ---- AL = byte for the DSP ----
+DspWrite proc near
+    push dx
+    push ax
+    mov dx,SB_BASE+0Ch
+dw_w:
+    in al,dx
+    test al,80h
+    jnz dw_w
+    pop ax
+    out dx,al
+    pop dx
+    ret
+DspWrite endp
+
+; ---- find the Sound Blaster, get a DMA buffer, read the clip table (170 bytes) ----
+SoundInit proc near
+    pusha
+    push es
+    mov byte ptr [sfx_ok],0
+    mov dx,SB_BASE+6            ; reset the DSP
+    mov al,1
+    out dx,al
+    mov cx,60
+si_d:
+    in al,dx
+    loop si_d
+    xor al,al
+    out dx,al
+    mov cx,0FFFFh
+si_w:
+    mov dx,SB_BASE+0Eh          ; wait for the answer
+    in al,dx
+    test al,80h
+    jnz si_r
+    loop si_w
+    jmp si_x                    ; no Sound Blaster
+si_r:
+    mov dx,SB_BASE+0Ah
+    in al,dx
+    cmp al,0AAh
+    jne si_x
+    mov bx,SFX_PARAS            ; try the exact size first (saves memory for JUMP.BIN)
+    mov ah,48h
+    int 21h
+    jc si_x
+    mov [sfx_alloc],ax
+    mov bx,ax
+    mov cl,4
+    shl bx,cl                   ; offset inside its 64K page
+    add bx,SFX_BUF-1
+    jnc si_ok                   ; fits in this page
+    mov es,ax                   ; crosses a 64K border: give it back, take twice the size
+    mov ah,49h
+    int 21h
+    mov bx,SFX_PARAS*2
+    mov ah,48h
+    int 21h
+    jc si_x
+    mov [sfx_alloc],ax
+    mov bx,ax
+    mov cl,4
+    shl bx,cl
+    add bx,SFX_BUF-1
+    jnc si_ok
+    mov cl,12                   ; no: start at the next 64K boundary
+    shr ax,cl
+    inc ax
+    shl ax,cl
+si_ok:
+    mov [dma_seg],ax
+    mov dx,offset fnamesfx      ; clip table = first 170 bytes of SFX.BIN
+    mov ax,3D00h
+    int 21h
+    jc si_free
+    mov bx,ax
+    mov dx,offset sfx_tab
+    mov cx,170
+    mov ah,3Fh
+    int 21h
+    mov ah,3Eh
+    int 21h
+    mov al,0D1h                 ; speaker on
+    call DspWrite
+    mov byte ptr [sfx_ok],1
+    jmp si_x
+si_free:
+    mov ax,[sfx_alloc]
+    mov es,ax
+    mov ah,49h
+    int 21h
+si_x:
+    pop es
+    popa
+    ret
+SoundInit endp
+
+; ---- AL = clip number: load it and start the DMA (does not wait) ----
+PlaySfx proc near
+    cmp byte ptr [sfx_ok],0
+    jne ps_go
+    ret
+ps_go:
+    pusha
+    push es
+    xor ah,ah
+    mov bx,ax
+    shl bx,1
+    shl bx,1
+    add bx,ax
+    shl bx,1                    ; BX = clip * 10
+    mov al,0D0h                 ; halt the clip that is still playing
+    call DspWrite
+    mov bp,[sfx_tab+bx+4]       ; BP = length
+    mov ax,[sfx_tab+bx+6]
+    mov [sfx_tc],al             ; this clip's sample rate
+    mov ax,[sfx_tab+bx+8]
+    mov [sfx_tk],ax             ; this clip's length in ticks
+    push word ptr [sfx_tab+bx+2]
+    push word ptr [sfx_tab+bx]
+    mov dx,offset fnamesfx
+    mov ax,3D00h
+    int 21h
+    pop dx                      ; offset (low)
+    pop cx                      ; offset (high)
+    jc ps_x
+    mov bx,ax                   ; file handle
+    mov ax,4200h                ; seek to the clip
+    int 21h
+    push ds
+    mov ds,[dma_seg]
+    xor dx,dx
+    mov cx,bp
+    mov ah,3Fh
+    int 21h
+    pop ds
+    mov ah,3Eh
+    int 21h
+    ; ---- program DMA channel 1 ----
+    mov ax,[dma_seg]
+    mov bx,ax
+    mov cl,12
+    shr bx,cl                   ; BL = page
+    mov cl,4
+    shl ax,cl                   ; AX = offset in the page
+    mov si,ax
+    mov al,5                    ; mask channel 1
+    out 0Ah,al
+    xor al,al                   ; clear the flip-flop
+    out 0Ch,al
+    mov al,49h                  ; single transfer, memory -> card, channel 1
+    out 0Bh,al
+    mov ax,si
+    out 02h,al
+    mov al,ah
+    out 02h,al
+    mov al,bl
+    out 83h,al
+    mov ax,bp
+    dec ax                      ; AX = length - 1
+    mov si,ax
+    out 03h,al
+    mov al,ah
+    out 03h,al
+    mov al,1                    ; unmask channel 1
+    out 0Ah,al
+    mov dx,SB_BASE+0Eh          ; acknowledge an old interrupt
+    in al,dx
+    ; ---- tell the DSP ----
+    mov al,40h
+    call DspWrite
+    mov al,[sfx_tc]
+    call DspWrite
+    mov al,14h                  ; 8-bit single-cycle DMA output
+    call DspWrite
+    mov ax,si
+    call DspWrite
+    mov ax,si
+    mov al,ah
+    call DspWrite
+    ; ---- remember when it ends (BIOS tick, 18.2 per second) ----
+    mov ax,[sfx_tk]
+    mov bx,40h
+    mov es,bx
+    add ax,es:[6Ch]
+    mov [sfx_end],ax
+    mov byte ptr [sfx_on],1
+ps_x:
+    pop es
+    popa
+    ret
+PlaySfx endp
+
+; ---- carry set while a voice clip is still playing ----
+SfxBusy proc near
+    push ax
+    push es
+    cmp byte ptr [sfx_on],0
+    je sb_no
+    mov ax,40h
+    mov es,ax
+    mov ax,es:[6Ch]
+    sub ax,[sfx_end]
+    jns sb_fin
+    pop es
+    pop ax
+    stc
+    ret
+sb_fin:
+    mov byte ptr [sfx_on],0
+sb_no:
+    pop es
+    pop ax
+    clc
+    ret
+SfxBusy endp
+
+; ============================================================
+
 ;  DUEL vs THE JOKER  -  best of 3 rounds
 ; ============================================================
 
@@ -1828,17 +2626,30 @@ ArenaClamp endp
 ; ---- new round: full health, fighters back to their corners ----
 ResetRound proc near
     push ax
+    push bx
     push si
     mov word ptr [hp],TUBE_H
-    mov word ptr [e_hp],TUBE_H
+    mov bl,[f_round]            ; the Joker is tougher every round (jhp table)
+    xor bh,bh
+    dec bx
+    shl bx,1
+    mov ax,[jhp+bx]
+    mov [e_hp],ax
+    mov [e_maxhp],ax
     cmp byte ptr [f_round],1
     je rr_nowx                  ; round 1: Batman stays where he is
     mov ax,[fcam]
-    add ax,70
+    add ax,FACE_BX              ; rounds 2/3: Batman steps to his mark
     mov [wx],ax
 rr_nowx:
-    mov ax,[fcam]
-    add ax,250
+    mov ax,[wx]                 ; the Joker starts right in front of Batman,
+    add ax,FACE_GAP             ; so they face each other - no run needed
+    mov bx,[fcam]
+    add bx,ARENA_R
+    cmp ax,bx
+    jle rr_ej
+    mov ax,bx
+rr_ej:
     mov [e_x],ax
     mov byte ptr [bat_dir],0
     mov byte ptr [e_dir],1
@@ -1848,14 +2659,30 @@ rr_nowx:
     mov word ptr [e_walk],0
     mov word ptr [binv],0
     mov byte ptr [kick_hit],0
-    mov byte ptr [bul_on],0
+    call ClearBullets
+    mov byte ptr [e_hits],0
+    mov word ptr [e_hf],0
+    mov word ptr [e_dcd],0
+    mov word ptr [e_burst],0
+    mov word ptr [e_fl],0
+    call PickWeapon             ; which weapon he starts the round with
     mov word ptr [bk_t],0
     mov byte ptr [act],0
     mov word ptr [act_t],0
     mov word ptr [jofs],0
     mov byte ptr [moving],0
     mov byte ptr [fphase],0
-    mov word ptr [f_timer],110
+    mov byte ptr [sfx_pend],1   ; play the ROUND n voice when the intro starts
+    mov ax,ROUND_LEN            ; no sound card: fixed banner times
+    mov bx,FIGHT_LEN
+    cmp byte ptr [sfx_ok],0
+    je rr_tm
+    mov ax,SND_GAP              ; sound: the voice sets the time, then a short pause
+    mov bx,SND_GAP
+rr_tm:
+    mov [fight_len],bx
+    add ax,bx
+    mov [f_timer],ax
     xor si,si
 rr_b:
     mov word ptr [bar_on+si],0
@@ -1869,6 +2696,7 @@ rr_m:
     cmp si,MAXBOMB*2
     jb rr_m
     pop si
+    pop bx
     pop ax
     ret
 ResetRound endp
@@ -1897,16 +2725,44 @@ ft_on:
     je ft_intro
     cmp al,2
     je ft_over
+    call SfxBusy
+    jc ft_frz                   ; let the VICTORY / YOU WIN / YOU LOSE sound finish
+    cmp byte ptr [win_seq],1
+    jne ft_p3
+    mov byte ptr [win_seq],2    ; VICTORY music is over: now the YOU WIN voice
+    mov al,13
+    call PlaySfx
+    jmp ft_frz
+ft_p3:
     dec word ptr [f_timer]      ; phase 3: match over, show result, then leave
     jnz ft_frz
     mov byte ptr [fexit],1
     jmp ft_frz
 ft_intro:
+    cmp byte ptr [sfx_pend],0
+    je ft_i1
+    mov byte ptr [sfx_pend],0
+    mov al,[f_round]
+    dec al                      ; clip 0..2 = ROUND 1..3
+    call PlaySfx
+    jmp ft_frz
+ft_i1:
+    call SfxBusy
+    jc ft_frz                   ; a voice is still playing: hold the banner
     dec word ptr [f_timer]
-    jnz ft_frz
+    mov ax,[f_timer]
+    cmp ax,[fight_len]
+    jne ft_i2
+    mov al,3                    ; banner turns to FIGHT!: say it
+    call PlaySfx
+ft_i2:
+    cmp word ptr [f_timer],0
+    jne ft_frz
     mov byte ptr [fphase],1     ; FIGHT!
     jmp ft_ret
 ft_over:
+    call SfxBusy
+    jc ft_frz                   ; let the K.O. voice finish
     dec word ptr [f_timer]
     jnz ft_frz
     cmp byte ptr [bwins],2
@@ -1919,9 +2775,14 @@ ft_over:
 ft_pwin:
     mov byte ptr [f_result],1
     add word ptr [score],1000
+    mov al,8                    ; VICTORY music first, YOU WIN voice after it
+    call PlaySfx
+    mov byte ptr [win_seq],1
     jmp ft_end
 ft_plose:
     mov byte ptr [f_result],2
+    mov al,9                    ; YOU LOSE
+    call PlaySfx
 ft_end:
     mov byte ptr [fphase],3
     mov word ptr [f_timer],210
@@ -1935,6 +2796,18 @@ ft_nb:
     je ft_nc
     dec word ptr [e_wait]
 ft_nc:
+    cmp word ptr [e_dcd],0
+    je ft_nd
+    dec word ptr [e_dcd]
+ft_nd:
+    cmp word ptr [e_hf],0
+    je ft_ne
+    dec word ptr [e_hf]
+ft_ne:
+    cmp word ptr [e_fl],0
+    je ft_nf
+    dec word ptr [e_fl]
+ft_nf:
     call BatAttacks             ; Batman's blows on the Joker
     cmp word ptr [e_hp],0
     jne ft_alive
@@ -1943,6 +2816,7 @@ ft_nc:
 ft_alive:
     call JokerAI
     call UpdateBullet           ; the Joker's shot flies / hits
+    call JokerBombHits          ; his bomb blows up next to Batman
     cmp word ptr [hp],0
     jne ft_ret
     inc byte ptr [ewins]        ; Batman is down: Joker wins the round
@@ -1950,9 +2824,17 @@ ft_alive:
     je ft_rend
     mov byte ptr [e_st],0
 ft_rend:
-    mov byte ptr [bul_on],0     ; no bullet survives the end of a round
+    mov al,7                    ; K.O.!
+    call PlaySfx
+    call ClearBullets           ; no bullet survives the end of a round
+    mov word ptr [e_hf],0
     mov byte ptr [fphase],2
-    mov word ptr [f_timer],100
+    mov ax,KO_LEN               ; how long the K.O. banner stays
+    cmp byte ptr [sfx_ok],0
+    je ft_ko1
+    mov ax,KO_GAP               ; sound: voice time + a short pause only
+ft_ko1:
+    mov [f_timer],ax
     mov byte ptr [act],0
     mov word ptr [act_t],0
     mov word ptr [jofs],0
@@ -1970,11 +2852,18 @@ ft_ret:
 FightTick endp
 
 ; ---- AX = damage to the Joker ----
+;      he is HARD TO KILL: nothing hurts him while he dashes back, and super armor
+;      means a blow only makes him stagger on every ARM_HITS-th hit (never while
+;      he winds up or fires), so Batman can not stun-lock him any more
 HitJoker proc near
     push ax
     push bx
     push dx
     cmp byte ptr [e_st],4
+    je hj_x
+    cmp byte ptr [e_st],5       ; dashing back: the blow misses
+    je hj_x
+    cmp byte ptr [e_st],6       ; in the air: the blow misses
     je hj_x
     mov bx,[e_hp]
     sub bx,ax
@@ -1985,11 +2874,24 @@ hj_ok:
     mov dx,10
     mul dx
     add [score],ax              ; score = 10 per point of damage
-    mov byte ptr [e_st],3       ; staggers (cancels his attack)
-    mov word ptr [e_tm],0
+    mov word ptr [e_hf],3       ; white flash, even when he does not stagger
     or bx,bx
-    jnz hj_x
+    jnz hj_alive
     mov byte ptr [e_st],4       ; KO
+    mov word ptr [e_tm],0
+    mov word ptr [e_hf],0       ; (the KO picture keeps its real colors)
+    jmp hj_x
+hj_alive:
+    cmp byte ptr [e_st],1       ; super armor: wind-up and shot can not be interrupted
+    je hj_x
+    cmp byte ptr [e_st],2
+    je hj_x
+    inc byte ptr [e_hits]
+    cmp byte ptr [e_hits],ARM_HITS
+    jb hj_x
+    mov byte ptr [e_hits],0
+    mov byte ptr [e_st],3       ; armor broken: he staggers
+    mov word ptr [e_tm],0
 hj_x:
     pop dx
     pop bx
@@ -2058,6 +2960,8 @@ BarangHits proc near
 bh_next:
     cmp word ptr [bar_on+si],0
     je bh_skip
+    cmp byte ptr [e_st],6       ; he is jumping: the batarang flies under him
+    je bh_skip
     mov ax,[bar_x+si]
     add ax,9                    ; right edge of the batarang
     mov bx,[e_x]
@@ -2108,14 +3012,16 @@ bo_p:
     call HitJoker
 bo_skip:
     add si,2
-    cmp si,MAXBOMB*2
+    cmp si,BATBOMB*2
     jb bo_next
     pop si
     pop ax
     ret
 BombHits endp
 
-; ---- the Joker's brain: walk up, wind up (warning), strike, rest ----
+; ---- the Joker's brain: walk up, wind up (warning), fire, rest ----
+;      weapon e_weap: 0 pistol, 1 tommy gun (burst of 3), 2 shotgun (close range blast)
+;      he also dashes back (state 5) when Batman swings at him from close up
 JokerAI proc near
     pusha
     mov al,[e_st]
@@ -2125,6 +3031,10 @@ JokerAI proc near
     je ja_strike
     cmp al,3
     je ja_hurt
+    cmp al,5
+    je ja_dodge
+    cmp al,6
+    je ja_jump
     mov ax,[wx]                 ; state 0: face Batman
     sub ax,[e_x]
     mov byte ptr [e_dir],0
@@ -2133,7 +3043,37 @@ JokerAI proc near
     mov byte ptr [e_dir],1
     neg ax
 ja_f:                           ; ax = distance
-    cmp ax,E_RANGE
+    cmp word ptr [e_dcd],0      ; --- dodge: Batman swings at him from close up ---
+    jne ja_nodg
+    cmp byte ptr [act],1
+    je ja_dg1
+    cmp byte ptr [act],2
+    jne ja_nodg
+ja_dg1:
+    cmp word ptr [act_t],2      ; decide only at the start of the swing
+    ja ja_nodg
+    cmp ax,KICK_REACH+10
+    jg ja_nodg
+    mov word ptr [e_dcd],14     ; no second roll for this same swing
+    call DodgeRoll              ; carry = he jumps
+    jnc ja_nodg
+    call JokerJump              ; leap away from the blow (or over Batman)
+    jmp ja_clamp
+ja_nodg:
+    cmp word ptr [e_dcd],0      ; --- a batarang flies at him: jump over it
+    jne ja_nobar
+    call BarangComing           ; carry = one is on its way
+    jnc ja_nobar
+    mov word ptr [e_dcd],14
+    call DodgeRoll
+    jnc ja_nobar
+    call JokerJump
+    jmp ja_clamp
+ja_nobar:
+    mov bl,[e_weap]             ; how close he wants to be depends on his weapon
+    xor bh,bh
+    shl bx,1
+    cmp ax,[wrange+bx]
     jle ja_near
     inc word ptr [e_walk]       ; too far: walk towards Batman
     mov ax,[e_x]
@@ -2154,7 +3094,11 @@ ja_near:
     jmp ja_clamp
 ja_wind:
     inc word ptr [e_tm]
-    cmp word ptr [e_tm],E_WIND
+    mov bl,[e_weap]
+    xor bh,bh
+    shl bx,1
+    mov ax,[e_tm]
+    cmp ax,[wwind+bx]           ; each weapon has its own warning time
     jb ja_clamp
     mov byte ptr [e_st],2
     mov word ptr [e_tm],0
@@ -2162,17 +3106,35 @@ ja_wind:
     jmp ja_clamp
 ja_strike:
     inc word ptr [e_tm]
-    cmp word ptr [e_tm],E_STRIKE
+    cmp word ptr [e_burst],0    ; tommy gun: the rest of the burst
+    je ja_sb
+    dec word ptr [e_bgap]
+    jnz ja_sb
+    dec word ptr [e_burst]
+    mov word ptr [e_bgap],BURST_GAP
+    call JokerBurstShot
+ja_sb:
+    mov bl,[e_weap]
+    xor bh,bh
+    shl bx,1
+    mov ax,[e_tm]
+    cmp ax,[wstrike+bx]
     jb ja_clamp
     mov byte ptr [e_st],0
     call Rand
+    shr ax,8
     and ax,31
     add ax,E_CD
     cmp byte ptr [opt_level],0
     je ja_cd
     sub ax,16                   ; HARD: he attacks more often
 ja_cd:
+    mov bl,[f_round]            ; later rounds: he shoots more often
+    xor bh,bh
+    shl bx,2
+    sub ax,bx
     mov [e_wait],ax
+    call PickWeapon             ; and he may change weapon
     jmp ja_clamp
 ja_hurt:
     inc word ptr [e_tm]
@@ -2192,6 +3154,49 @@ ja_nokb:
     jb ja_clamp
     mov byte ptr [e_st],0
     mov word ptr [e_wait],12
+    jmp ja_clamp
+ja_jump:                        ; state 6: jump to a new place, can not be hurt in the air
+    inc word ptr [e_tm]
+    mov ax,[e_jvx]
+    add [e_x],ax                ; sideways
+    mov ax,[wx]                 ; keep facing Batman, also when he flies over him
+    sub ax,[e_x]
+    mov byte ptr [e_dir],0
+    jns ja_jf
+    mov byte ptr [e_dir],1
+ja_jf:
+    mov ax,[e_tm]               ; height = 4*H*t*(L-t) / (L*L)
+    mov bx,JD_LEN
+    sub bx,ax
+    mul bx
+    mov bx,JD_H4
+    mul bx
+    mov bx,JD_LEN*JD_LEN
+    xor dx,dx
+    div bx
+    mov [e_jy],ax
+    cmp word ptr [e_tm],JD_LEN
+    jb ja_clamp
+    mov word ptr [e_jy],0       ; landed: back to normal, and he hits back quickly
+    mov byte ptr [e_st],0
+    mov word ptr [e_wait],10
+    jmp ja_clamp
+ja_dodge:                       ; state 5: dash away from Batman, can not be hurt
+    inc word ptr [e_tm]
+    mov ax,[e_x]
+    cmp byte ptr [e_dir],0      ; 0 = Batman is on his right: dash left
+    jne ja_dr
+    sub ax,DODGE_SPD
+    jmp ja_ds
+ja_dr:
+    add ax,DODGE_SPD
+ja_ds:
+    mov [e_x],ax
+    cmp word ptr [e_tm],DODGE_LEN
+    jb ja_clamp
+    mov byte ptr [e_st],0
+    mov word ptr [e_wait],6     ; and he hits back quickly
+    mov word ptr [e_dcd],DODGE_CD
 ja_clamp:
     mov ax,[e_x]
     mov bx,[fcam]
@@ -2211,74 +3216,391 @@ ja_c2:
     ret
 JokerAI endp
 
-; ---- the Joker pulls the trigger: a bullet leaves the muzzle ----
+; ---- dice for a dodge jump: carry set = he jumps (NORMAL: 1 chance in 2, HARD: 3 in 4) ----
+DodgeRoll proc near
+    push ax
+    call Rand
+    shr ax,8
+    and ax,3
+    cmp byte ptr [opt_level],0
+    jne dr_h
+    test ax,1
+    jz dr_yes
+    jmp dr_no
+dr_h:
+    cmp ax,3
+    jb dr_yes
+dr_no:
+    clc
+    pop ax
+    ret
+dr_yes:
+    stc
+    pop ax
+    ret
+DodgeRoll endp
+
+; ---- carry set = a batarang is flying at the Joker (12..80 pixels in front of it) ----
+BarangComing proc near
+    push ax
+    push si
+    xor si,si
+bcm_next:
+    cmp word ptr [bar_on+si],0
+    je bcm_skip
+    mov ax,[e_x]
+    sub ax,[bar_x+si]           ; Joker x - batarang x
+    cmp word ptr [bar_dir+si],0
+    je bcm_d
+    neg ax                      ; thrown to the left: mirror
+bcm_d:                          ; ax = how far in front of the batarang he stands
+    cmp ax,12
+    jl bcm_skip
+    cmp ax,80
+    jg bcm_skip
+    stc
+    jmp bcm_out
+bcm_skip:
+    add si,2
+    cmp si,MAXBAR*2
+    jb bcm_next
+    clc
+bcm_out:
+    pop si
+    pop ax
+    ret
+BarangComing endp
+
+; ---- start a jump: away from Batman, or over him (wall too close = over him) ----
+JokerJump proc near
+    push ax
+    push bx
+    mov ax,[e_x]
+    sub ax,[fcam]               ; ax = his screen x
+    mov bx,-JD_SPD              ; Batman on his right (e_dir 0): away = left
+    cmp byte ptr [e_dir],0
+    je jj_a
+    mov bx,JD_SPD               ; Batman on his left: away = right
+jj_a:
+    push ax
+    call Rand
+    test ax,0100h               ; 1 chance in 2: jump over Batman instead
+    pop ax
+    jnz jj_over
+    or bx,bx
+    js jj_left
+    cmp ax,ARENA_R-70           ; away = right: wall too close?
+    jg jj_over
+    jmp jj_go
+jj_left:
+    cmp ax,ARENA_L+70           ; away = left: wall too close?
+    jl jj_over
+    jmp jj_go
+jj_over:
+    neg bx                      ; toward Batman, and over him
+jj_go:
+    mov [e_jvx],bx
+    mov word ptr [e_jy],0
+    mov byte ptr [e_st],6
+    mov word ptr [e_tm],0
+    mov word ptr [e_dcd],JD_CD
+    pop bx
+    pop ax
+    ret
+JokerJump endp
+
+; ---- the Joker pulls the trigger (his weapon decides what leaves the muzzle) ----
 JokerStrike proc near
     push ax
-    mov al,[e_dir]              ; 1 = he faces left, so the bullet flies left
-    mov [bul_dir],al
-    mov ax,[e_x]
-    cmp byte ptr [e_dir],0
-    jne jst_l
-    add ax,BUL_OFS
-    jmp jst_s
-jst_l:
-    sub ax,BUL_OFS
-jst_s:
-    mov [bul_x],ax
-    mov byte ptr [bul_on],1
+    cmp byte ptr [e_weap],1
+    je jst_tm
+    cmp byte ptr [e_weap],2
+    je jst_sg
+    cmp byte ptr [e_weap],3
+    je jst_bm
+    mov al,1                    ; pistol: one bullet
+    call SpawnBullet
+    mov al,14                   ; PISTOL gunshot
+    call PlaySfx
+    jmp jst_f
+jst_tm:
+    mov al,2                    ; tommy gun: first bullet now, two more follow
+    call SpawnBullet
+    mov al,15                   ; TOMMY GUN pop
+    call PlaySfx
+    mov word ptr [e_burst],2
+    mov word ptr [e_bgap],BURST_GAP
+    jmp jst_f
+jst_sg:
+    mov al,3                    ; shotgun: one wide blast
+    call SpawnBullet
+    mov al,16                   ; SHOTGUN boom
+    call PlaySfx
+    jmp jst_f
+jst_bm:
+    call SpawnJokerBomb         ; bomb: he lobs it in an arc, it lands on Batman
+    mov al,11                   ; bomb throw sound
+    call PlaySfx
+    jmp jst_x
+jst_f:
+    mov word ptr [e_fl],FLASH_LEN
+jst_x:
     pop ax
     ret
 JokerStrike endp
 
-; ---- the bullet flies; when it reaches Batman it hurts him ----
+; ---- tommy gun: the next bullet of the burst ----
+JokerBurstShot proc near
+    push ax
+    mov al,2
+    call SpawnBullet
+    mov al,15
+    call PlaySfx
+    mov word ptr [e_fl],FLASH_LEN
+    pop ax
+    ret
+JokerBurstShot endp
+
+; ---- the Joker lobs a bomb at Batman (bomb slots BATBOMB.., drawn / fused / exploded
+;      by the same UpdateBombs / DrawBombs as Batman's bombs) ----
+SpawnJokerBomb proc near
+    push ax
+    push bx
+    push dx
+    push si
+    mov si,BATBOMB*2
+sjb_find:
+    cmp word ptr [bomb_st+si],0
+    je sjb_got
+    add si,2
+    cmp si,MAXBOMB*2
+    jb sjb_find
+    jmp sjb_x                   ; both of his bomb slots are busy
+sjb_got:
+    mov ax,[wx]                 ; the distance to Batman decides how hard he throws
+    sub ax,[e_x]
+    jns sjb_d
+    neg ax
+sjb_d:
+    xor dx,dx
+    mov bx,JB_AIR
+    div bx                      ; ax = sideways speed so that it lands on Batman
+    cmp ax,2
+    jge sjb_c1
+    mov ax,2
+sjb_c1:
+    cmp ax,11
+    jle sjb_c2
+    mov ax,11
+sjb_c2:
+    mov bx,ax                   ; bx = speed
+    mov ax,[e_x]
+    cmp byte ptr [e_dir],0
+    jne sjb_l
+    add ax,16
+    mov [bomb_vx+si],bx
+    jmp sjb_s
+sjb_l:
+    sub ax,22
+    neg bx
+    mov [bomb_vx+si],bx
+sjb_s:
+    mov [bomb_x+si],ax
+    mov word ptr [bomb_y+si],JB_Y
+    mov word ptr [bomb_vy+si],-5
+    mov word ptr [bomb_t+si],0
+    mov word ptr [bomb_st+si],1
+sjb_x:
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+SpawnJokerBomb endp
+
+; ---- his bomb explodes (first frame): it hurts Batman when he is close and not high in the air ----
+JokerBombHits proc near
+    push ax
+    push si
+    mov si,BATBOMB*2
+jbh_next:
+    cmp word ptr [bomb_st+si],3
+    jne jbh_skip
+    cmp word ptr [bomb_t+si],0
+    jne jbh_skip
+    mov ax,[bomb_x+si]
+    add ax,3
+    sub ax,[wx]
+    jns jbh_p
+    neg ax
+jbh_p:
+    cmp ax,BOMB_REACH
+    jg jbh_skip
+    cmp word ptr [binv],0
+    jne jbh_skip
+    cmp word ptr [jofs],JB_JUMP
+    jge jbh_skip                ; jumping high: the blast goes under him
+    mov ax,4                    ; projectile type 4 = the Joker's bomb
+    call BatShot
+jbh_skip:
+    add si,2
+    cmp si,MAXBOMB*2
+    jb jbh_next
+    pop si
+    pop ax
+    ret
+JokerBombHits endp
+
+; ---- AL = 1 pistol bullet, 2 tommy gun bullet, 3 shotgun blast: put it in a free slot ----
+SpawnBullet proc near
+    push ax
+    push bx
+    push dx
+    push si
+    xor ah,ah
+    mov dx,ax                   ; dx = projectile type
+    xor si,si
+sbl_find:
+    cmp word ptr [bul_on+si],0
+    je sbl_free
+    add si,2
+    cmp si,MAXBUL*2
+    jb sbl_find
+    jmp sbl_x                   ; all slots busy
+sbl_free:
+    mov [bul_on+si],dx
+    mov bl,[e_dir]              ; 1 = he faces left, so it flies left
+    xor bh,bh
+    mov [bul_dir+si],bx
+    mov ax,[e_x]
+    or bx,bx
+    jnz sbl_l
+    add ax,BUL_OFS
+    jmp sbl_s
+sbl_l:
+    sub ax,BUL_OFS
+sbl_s:
+    mov [bul_x+si],ax
+    mov word ptr [bul_life+si],200
+    cmp dx,3
+    jne sbl_x
+    mov word ptr [bul_life+si],SHOT_LIFE
+sbl_x:
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+SpawnBullet endp
+
+; ---- no projectile in the air ----
+ClearBullets proc near
+    push si
+    xor si,si
+cb_l:
+    mov word ptr [bul_on+si],0
+    add si,2
+    cmp si,MAXBUL*2
+    jb cb_l
+    pop si
+    ret
+ClearBullets endp
+
+; ---- he picks a weapon for his next attack (wpick: 4 choices per round) ----
+PickWeapon proc near
+    push ax
+    push bx
+    call Rand
+    shr ax,8
+    and ax,3
+    mov bl,[f_round]
+    dec bl
+    xor bh,bh
+    shl bx,2                    ; row of this round
+    add bx,ax
+    mov al,[wpick+bx]
+    mov [e_weap],al
+    pop bx
+    pop ax
+    ret
+PickWeapon endp
+
+; ---- the projectiles fly; when one reaches Batman it hurts him ----
+;      a pistol / tommy gun bullet goes under him when he jumps, a shotgun blast does not
 UpdateBullet proc near
     push ax
     push bx
-    cmp byte ptr [bul_on],0
-    je ubl_x
-    mov ax,[bul_x]
-    cmp byte ptr [bul_dir],0
-    jne ubl_l
-    add ax,BUL_SPEED
-    jmp ubl_s
-ubl_l:
-    sub ax,BUL_SPEED
-ubl_s:
-    mov [bul_x],ax
+    push cx
+    push si
+    xor si,si
+ubx_next:
+    cmp word ptr [bul_on+si],0
+    je ubx_skip
+    mov bx,[bul_on+si]
+    dec bx
+    shl bx,1
+    mov cx,[bspd+bx]            ; speed of this projectile
+    mov ax,[bul_x+si]
+    cmp word ptr [bul_dir+si],0
+    jne ubx_l
+    add ax,cx
+    jmp ubx_s
+ubx_l:
+    sub ax,cx
+ubx_s:
+    mov [bul_x+si],ax
+    dec word ptr [bul_life+si]
+    jz ubx_kill                 ; the shotgun blast does not fly far
     mov bx,[wx]
     sub bx,ax
-    jns ubl_p
+    jns ubx_p
     neg bx
-ubl_p:                          ; bx = distance between bullet and Batman
+ubx_p:                          ; bx = distance between projectile and Batman
     cmp bx,BUL_HIT
-    jg ubl_far
+    jg ubx_far
     cmp word ptr [binv],0
-    jne ubl_far                 ; still protected: the bullet flies on
+    jne ubx_far                 ; still protected: it flies on
+    cmp word ptr [bul_on+si],3  ; shotgun blast: no jumping over it, no crawling under it
+    je ubx_hit
+    cmp byte ptr [act],5        ; crawling (X): pistol / tommy gun bullets fly over him
+    je ubx_far
     cmp word ptr [jofs],10
-    jge ubl_far                 ; Batman is in the air: the bullet goes under him
+    jge ubx_far                 ; Batman is in the air: it goes under him
+ubx_hit:
+    mov ax,[bul_on+si]          ; BatShot wants the projectile type
     call BatShot
-    mov byte ptr [bul_on],0
-    jmp ubl_x
-ubl_far:
-    mov ax,[bul_x]
+    mov word ptr [bul_on+si],0
+    jmp ubx_skip
+ubx_far:
+    mov ax,[bul_x+si]
     sub ax,[cam_x]
     cmp ax,340                  ; unsigned: also catches negative = left of the screen
-    jb ubl_x
-    mov byte ptr [bul_on],0
-ubl_x:
+    jb ubx_skip
+ubx_kill:
+    mov word ptr [bul_on+si],0
+ubx_skip:
+    add si,2
+    cmp si,MAXBUL*2
+    jb ubx_next
+    pop si
+    pop cx
     pop bx
     pop ax
     ret
 UpdateBullet endp
 
-; ---- the bullet hits Batman: health goes down, or he is shot down ----
+; ---- a projectile hits Batman: AX = its type (1 pistol, 2 tommy gun, 3 shotgun, 4 bomb) ----
+;      health goes down (bdmg table, HARD = +2), or he is shot down
 BatShot proc near
     push ax
     push bx
-    mov bx,E_DMG
+    mov bx,ax
+    dec bx
+    shl bx,1
+    mov bx,[bdmg+bx]            ; damage of this weapon
     cmp byte ptr [opt_level],0
     je bsh_d
-    mov bx,E_DMG_HARD
+    add bx,E_DMG_HARD-E_DMG
 bsh_d:
     mov ax,[hp]
     sub ax,bx
@@ -2386,6 +3708,10 @@ DrawDuelJoker proc near
     mov word ptr [js_off],0     ; sideways shift toward Batman (+) / away (-)
     mov byte ptr [js_flash],0
     mov word ptr [js_y],180-JOK_H   ; feet on the ground line
+    cmp word ptr [e_hf],0       ; he took a blow: white flash (even without a stagger)
+    je xj_nhf
+    mov byte ptr [js_flash],1
+xj_nhf:
     cmp byte ptr [e_st],4
     je xj_ko
     cmp byte ptr [e_st],1
@@ -2394,6 +3720,10 @@ DrawDuelJoker proc near
     je xj_s
     cmp byte ptr [e_st],3
     je xj_h
+    cmp byte ptr [e_st],5
+    je xj_d
+    cmp byte ptr [e_st],6
+    je xj_j
     test word ptr [e_walk],8    ; walking: small bob
     jz xj_go
     dec word ptr [js_y]
@@ -2406,9 +3736,49 @@ xj_w:
 xj_wm:
     KRECT -2,106,4,9,2          ; gold "!" over his head
     KRECT -2,117,4,3,2
+    cmp byte ptr [e_weap],3     ; bomb: he holds it up in his hand
+    jne xj_go
+    mov ax,[jsx]
+    cmp byte ptr [e_dir],0
+    jne xj_hl
+    add ax,22
+    jmp xj_hb
+xj_hl:
+    sub ax,28
+xj_hb:
+    mov bx,130
+    mov cx,7
+    mov dx,7
+    mov si,12                   ; dark gray body
+    call ClipRect
+    inc ax
+    inc bx
+    mov cx,3
+    mov dx,3
+    mov si,3                    ; light gray shine
+    call ClipRect
+    mov bx,127
+    mov cx,2
+    mov dx,3
+    mov si,14                   ; red spark
+    call ClipRect
     jmp xj_go
 xj_s:
     mov word ptr [js_off],-2    ; shot fired: small recoil
+    cmp byte ptr [e_weap],3
+    jne xj_go
+    mov word ptr [js_off],5     ; bomb thrown: he leans toward Batman
+    jmp xj_go
+xj_j:                           ; jumping: the same picture, lifted off the ground
+    mov ax,180-JOK_H
+    sub ax,[e_jy]
+    mov [js_y],ax
+    jmp xj_go
+xj_d:
+    mov word ptr [js_off],-3    ; dash back: leans away, every other frame a gray ghost
+    test word ptr [e_tm],1
+    jz xj_go
+    mov byte ptr [js_flash],3
     jmp xj_go
 xj_h:
     mov word ptr [js_off],-5    ; hurt: thrown back, white flash
@@ -2450,8 +3820,8 @@ xj_set:
     call DrawJSpr
     cmp byte ptr [e_st],2       ; firing: muzzle flash in front of the gun
     jne xj_end
-    cmp word ptr [e_tm],FLASH_LEN
-    jae xj_end
+    cmp word ptr [e_fl],0       ; (every bullet of a tommy gun burst flashes again)
+    je xj_end
     mov ax,[js_sx]
     cmp byte ptr [js_flip],0
     jne xj_fm
@@ -2464,6 +3834,19 @@ xj_fp:
     add word ptr [js_y],GUN_ROW-2
     mov word ptr [js_w],FLASH_W
     mov word ptr [js_h],FLASH_H
+    mov si,offset flash_spr
+    call DrawJSpr
+    cmp byte ptr [e_weap],2     ; shotgun: a second flash further out = bigger blast
+    jne xj_end
+    mov ax,[js_sx]
+    cmp byte ptr [js_flip],0
+    jne xj_f2
+    sub ax,FLASH_W
+    jmp xj_f3
+xj_f2:
+    add ax,FLASH_W
+xj_f3:
+    mov [js_sx],ax
     mov si,offset flash_spr
     call DrawJSpr
 xj_end:
@@ -2510,19 +3893,27 @@ dk_draw:
     ret
 DrawBatKO endp
 
-; ---- the Joker's bullet: a short orange streak with a bright head ----
+; ---- the Joker's projectiles: pistol = orange streak, tommy gun = long thin tracer,
+;      shotgun = orange fireball ----
 DrawBullet proc near
     pusha
-    cmp byte ptr [bul_on],0
-    je drb_x
-    mov ax,[bul_x]
+    xor di,di
+drb_next:
+    cmp word ptr [bul_on+di],0
+    je drb_skip
+    mov ax,[bul_x+di]
     sub ax,[cam_x]
-    mov bx,BUL_Y
+    mov bx,[bul_on+di]
+    cmp bx,3
+    je drb_shot
+    cmp bx,2
+    je drb_tom
+    mov bx,BUL_Y                ; pistol: short orange streak with a bright head
     mov cx,7
     mov dx,2
     mov si,60
-    cmp byte ptr [bul_dir],0
-    jne drb_l
+    cmp word ptr [bul_dir+di],0
+    jne drb_pl
     push ax                     ; flies right: tail on the left, head on the right
     sub ax,7
     call ClipRect
@@ -2530,8 +3921,8 @@ DrawBullet proc near
     mov cx,3
     mov si,62
     call ClipRect
-    jmp drb_x
-drb_l:
+    jmp drb_skip
+drb_pl:
     push ax                     ; flies left: head on the left, tail on the right
     call ClipRect
     pop ax
@@ -2539,7 +3930,58 @@ drb_l:
     mov cx,3
     mov si,62
     call ClipRect
-drb_x:
+    jmp drb_skip
+drb_tom:
+    mov bx,BUL_Y+1              ; tommy gun: long thin tracer with a hot head
+    mov cx,10
+    mov dx,1
+    mov si,61
+    cmp word ptr [bul_dir+di],0
+    jne drb_tl
+    push ax                     ; flies right
+    sub ax,10
+    call ClipRect
+    pop ax
+    sub ax,2
+    jmp drb_th
+drb_tl:
+    push ax                     ; flies left
+    call ClipRect
+    pop ax
+drb_th:
+    mov bx,BUL_Y
+    mov cx,3
+    mov dx,2
+    mov si,62
+    call ClipRect
+    jmp drb_skip
+drb_shot:                       ; shotgun: dark rim, orange body, hot core
+    push ax
+    sub ax,8
+    mov bx,BUL_Y-5
+    mov cx,16
+    mov dx,12
+    mov si,59
+    call ClipRect
+    pop ax
+    push ax
+    sub ax,6
+    mov bx,BUL_Y-3
+    mov cx,12
+    mov dx,8
+    mov si,60
+    call ClipRect
+    pop ax
+    sub ax,3
+    mov bx,BUL_Y-1
+    mov cx,6
+    mov dx,4
+    mov si,62
+    call ClipRect
+drb_skip:
+    add di,2
+    cmp di,MAXBUL*2
+    jb drb_next
     popa
     ret
 DrawBullet endp
@@ -2574,10 +4016,21 @@ DrawFightHud proc near
     pusha
     RECTF 202,17,115,10,3       ; frame
     RECTF 204,19,111,6,0        ; empty
-    mov ax,[e_hp]
-    mov bx,3
+    mov ax,[e_hp]               ; width = e_hp * BAR_W / e_maxhp
+    mov bx,BAR_W
     mul bx
-    mov cx,ax                   ; width = 3 per health point
+    mov bx,[e_maxhp]
+    or bx,bx
+    jz xh_z
+    div bx
+xh_z:
+    mov cx,ax
+    cmp word ptr [e_hp],0       ; still alive: always show at least 1 pixel
+    je xh_nz
+    or cx,cx
+    jnz xh_nz
+    mov cx,1
+xh_nz:
     or cx,cx
     jz xh_nf
     mov ax,204
@@ -2591,6 +4044,14 @@ xh_nf:
     mov word ptr [txt_x],202
     mov word ptr [txt_y],29
     mov si,offset lJoker
+    call DrawStr
+    mov bl,[e_weap]             ; name of the weapon in his hand, under the health bar
+    xor bh,bh
+    shl bx,1
+    mov si,[wname+bx]
+    mov word ptr [txt_col],2
+    mov word ptr [txt_x],202
+    mov word ptr [txt_y],39
     call DrawStr
     xor si,si                   ; Joker round marks
     cmp byte ptr [ewins],1
@@ -2666,7 +4127,8 @@ DrawBanner proc near
     je bn_end
     jmp bn_x
 bn_intro:
-    cmp word ptr [f_timer],50
+    mov ax,[fight_len]
+    cmp word ptr [f_timer],ax
     jbe bn_fight
     mov al,[f_round]
     add al,'0'
