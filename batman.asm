@@ -14,6 +14,9 @@
 ;            and land in a new place (he can not be hurt in the air)
 ;  SPACE   : Batman JUMPS (move with the arrows, L = batarang, K = bomb in the air;
 ;            sprites: JUMP.BIN, optional)
+;  MENUS   : after the Equipment monitor -> hero menu (Batman / Robin) -> enemy menu
+;            (The Joker / Catwoman) -> the chosen boss's stage -> battle -> VICTORY / GAME OVER
+;            (SELECT.INC + SELECT.BIN; ROBIN = Batman's sprites recolored at start-up)
 ;  TASM 5.1  |  VGA mode 13h (320x200, 256 colors)
 ;
 ;  Needs in the same folder:  ALFRED.INC  (assembled in)
@@ -24,7 +27,8 @@
 ;
 ;  Title:  UP/DOWN = choose, ENTER/SPACE = select, ESC = quit
 ;  Option: UP/DOWN = choose, LEFT/RIGHT/ENTER = change, ESC = back
-;  Cutscene: ENTER/SPACE = next page, ESC = skip
+;  Cutscene: plays by itself (each page moves on after AUTO_DELAY frames)
+;            ENTER = skip to the last conversation -> Equipment page, ESC = skip all
 ; ============================================================
 .286
 .MODEL SMALL
@@ -46,6 +50,9 @@ S_BRUCE   EQU 2
 S_HARLEY  EQU 3
 S_JOKER   EQU 4
 S_BATMAN  EQU 5
+
+; ---------------- cutscene auto-play ----------------------
+AUTO_DELAY EQU 110          ; vsync frames (~1.5 s) a finished page stays before the next one
 
 ; ---------------- title slide-in speed (slow motion) ------
 SLIDE_STEP  EQU 1           ; rows moved per step
@@ -142,6 +149,8 @@ blink     dw 0
 curmon    db 0FFh           ; monitor currently shown
 skipf     db 0              ; 1 = skip cutscene
 fastf     db 0              ; 1 = show text instantly
+jumpf     db 0              ; 1 = ENTER pressed: jump to the last conversation
+canjmp    db 0              ; 1 = ENTER may still skip (not yet at the last conversation)
 spk       db 0
 noise_tab db 0,12,3,1       ; static colors
 
@@ -190,6 +199,7 @@ jokertv_img db 10912 dup(0)     ; JOKERTV.BIN: bitmap 124x88 (must stay right af
     INCLUDE EQUIP.INC       ; palJ (colors 144..159) + equip_img
     INCLUDE STAGE.INC       ; sprite table + constants (colors 64..255 from STAGE.BIN)
     INCLUDE JOKSPR.INC      ; Joker duel sprite (palette slots 48..58)
+    INCLUDE PENFLY.INC      ; Penguin umbrella ride + chopper: canopy, fire, flash, rotor tables
 palbuf    db 256*3 dup(0)   ; working palette (colors 0..255)
 
 ; ---------------- strings ---------------------------------
@@ -221,7 +231,8 @@ k_k      db 0                   ; W = jump kick
 thr_cd   dw 0                   ; frames to wait before the next batarang in the air
 k_d      db 0                   ; L = batarang (ITEM)
 MAXBAR   EQU 8                  ; how many batarangs can be in the air at once
-MAXBUL   EQU 4                  ; how many of the Joker's projectiles can be in the air at once
+MAXBUL   EQU 8                  ; how many of the Joker's projectiles can be in the air at once
+MAXFL    EQU 8                  ; Penguin chopper: fires on screen at once
 CR_W     EQU 92                 ; CRAWL.BIN: every picture is 92 x 48, 0 = transparent
 CR_H     EQU 48
 CR_N     EQU 10                 ; 10 pictures: 0-7 roll forward, 8-9 crawling
@@ -278,6 +289,17 @@ bar_img2 db 0,0,0,3,0,3,0,0,0
          db 0,3,12,12,12,12,12,3,0
          db 3,3,12,3,1,3,12,3,3
          db 3,0,0,3,0,3,0,0,3
+; Robin's weapon (from the gameplay video): a spinning green ball (palette slots 18 / 21 green, 16 spark), 2 pictures that alternate
+bar_rimg  db 0,0,21,21,21,21,21,0,0
+          db 0,21,18,18,16,21,18,21,0
+          db 0,21,18,21,18,18,18,21,0
+          db 0,21,18,18,21,18,21,21,0
+          db 0,0,21,21,21,21,21,0,0
+bar_rimg2 db 0,0,21,21,21,21,21,0,0
+          db 0,21,21,18,18,18,21,21,0
+          db 0,21,18,18,21,18,16,21,0
+          db 0,21,21,18,18,21,18,21,0
+          db 0,0,21,21,21,21,21,0,0
 cam_x    dw 0                   ; camera (world x of the left screen edge)
 wx       dw 0                   ; Batman world x
 hp       dw 0                   ; health bar height
@@ -342,19 +364,31 @@ bul_on   dw MAXBUL dup(0)       ; 0 = free slot, else 1 pistol bullet, 2 tommy g
 bul_dir  dw MAXBUL dup(0)       ; 0 = flies right, 1 = flies left
 bul_x    dw MAXBUL dup(0)       ; world x of its head
 bul_life dw MAXBUL dup(0)       ; frames it can still fly (the shotgun blast has a short range)
-; ---- the Joker's weapons / difficulty tables (0 = pistol, 1 = tommy gun, 2 = shotgun, 3 = bomb) ----
+; ---- the Joker's weapons / difficulty tables (0 = pistol, 1 = tommy gun, 2 = shotgun, 3 = bomb;
+;      for Catwoman slot 3 is her WHIP LASH: bdmg[3] is its damage, there is no bomb) ----
 jhp      dw 37,37,37            ; his health in round 1, 2, 3  (original size = TUBE_H = 37)
 wrange   dw 140,160,90,150       ; distance he stops at and shoots from
-wwind    dw 14,12,18,16         ; wind-up (warning) frames before the shot
-wstrike  dw 8,16,10,10          ; frames the strike lasts (the tommy gun needs time for 3 bullets)
+wwind    dw 8,7,10,9            ; wind-up frames before the shot (was 14,12,18,16: much quicker now)
+wstrike  dw 14,10,8,8           ; frames the strike lasts (was 8,16,10,10; the tommy gun burst still fits: 3 bullets 4 frames apart)
 bspd     dw 9,12,8              ; projectile speed, pixels per frame
 bdmg     dw 4,3,8,6             ; damage to Batman: pistol, tommy, shotgun, bomb (NORMAL; HARD adds 2 per hit)
 wpick    db 0,0,1,3, 0,1,2,3, 1,2,3,3   ; weapon draw: 4 entries per round (round 1, 2, 3)
+wpickc   db 1,3,1,3, 1,2,3,3, 1,2,3,3   ; the same draw for Catwoman: no weapon 0 (the old WHIP bullet), only CLAWS, KICK and LASH
 sPistol  db "PISTOL",0
 sTommy   db "TOMMY GUN",0
 sShotgun db "SHOTGUN",0
 sBomb    db "BOMB",0
 wname    dw offset sPistol,offset sTommy,offset sShotgun,offset sBomb
+sWhip    db "WHIP",0            ; stage 2: names of her attacks (same 4 slots as the weapons)
+sClaws   db "CLAWS",0
+sKick    db "KICK",0
+sLash    db "LASH",0            ; slot 3 = her whip lash (this used to be a lobbed smoke bomb)
+wname2   dw offset sWhip,offset sClaws,offset sKick,offset sLash
+sPGun    db "UMBRELLA GUN",0    ; the Penguin: names of his attacks (same 4 slots as the weapons)
+sPJab    db "UMBRELLA JAB",0    ; slot 1 = close-range jab (her claws)
+sPBlast  db "UMBRELLA BLAST",0  ; slot 2 = shot from the umbrella (her kick)
+sPLunge  db "UMBRELLA LUNGE",0  ; slot 3 = long thrust (her whip lash)
+wname3   dw offset sPGun,offset sPJab,offset sPBlast,offset sPLunge
 bk_t     dw 0                   ; frames since Batman was shot down
 sFight   db "FIGHT!",0
 sKO      db "K.O.",0
@@ -429,6 +463,149 @@ lBruce  db "BRUCE W.",0
 lHarley db "HARLEY.Q",0
 lJoker  db "THE JOKER",0
 lBatman db "BATMAN",0
+lCat    db "CATWOMAN",0
+lPeng   db "THE PENGUIN",0
+e_name  dw offset lJoker        ; name shown above the enemy health bar (changes in stage 2)
+enemy_no db 1                   ; 1 = the Joker, 2 = stage 2 enemy
+fnamest2 db "STAGE2.BIN",0      ; stage 2 background (320 x 200, colors 64..255 of STAGE.BIN)
+fnamecat db "ENEMY2.BIN",0      ; enemy 2 pictures: 33 palette bytes + 8 pictures of 80 x 64
+fnamepeng db "ENEMY3.BIN",0     ; the PENGUIN: same layout as ENEMY2.BIN (33 palette bytes + 8 pictures of 80 x 64 + 6 of 144 x 64)
+cat_fname dw offset fnamecat    ; file that LoadCat reads: ENEMY2.BIN (Catwoman) or ENEMY3.BIN (the Penguin)
+cat_on   db 0                   ; 1 = ENEMY2.BIN loaded and enemy 2 is on screen
+cat_pose dw 0                   ; picture to draw: 0 stand, 1 walk, 2 wind-up, 3 attack, 4 hurt, 5 dash, 6 jump, 7 down,
+                                ;   8 whip wind-up, 9 whip lash, 10 whip fully out, 11 claws out (wind-up), 12 claw slash, 13 lunge
+                                ;   (poses 8..13 are 144 x 64)
+cat_whip db 0                   ; 1 = ENEMY2.BIN also held her 3 whip pictures (they live in street screen 4)
+cat_pal  db 33 dup(0)           ; her 11 colors (palette slots 48..58)
+fnamepbg db "PENBG.BIN",0         ; the Penguin's own background (320 x 200, own colors in slots 64..)
+pbg_pal  db 145 dup(0)          ; color count + up to 48 colors
+fnamepfly db "PENFLY.BIN",0     ; the Penguin's flying pictures + the chopper (optional: without it he just jumps)
+pen_on   db 0                   ; 1 = fighting the Penguin (umbrella ride + chopper are active)
+pen_fly  db 0                   ; 1 = PENFLY.BIN loaded
+pen_pal  db 15 dup(0)           ; chopper colors (palette slots 59..63)
+p_cd     dw 0                   ; frames before the next umbrella ride
+pf_f     dw 0                   ; flying picture being drawn
+ss_seg   dw 0                   ; DrawSegSpr: segment, offset, size of the picture
+ss_off   dw 0
+ss_w     dw 0
+ss_h     dw 0
+ch_st    db 0                   ; chopper: 0 away, 1 flying over
+ch_t     dw 0                   ; frames until the next pass
+ch_x     dw 0                   ; screen x of its middle
+ch_dir   db 0                   ; 0 flies right, 1 flies left
+ch_fire  dw 0                   ; frames until the next shot
+ch_fl    dw 0                   ; frames of muzzle flash left
+ch_fx    dw 0                   ; muzzle flash position
+ch_fy    dw 0
+ch_n     dw 0                   ; frame counter (rotor flicker, bobbing)
+ch_tg    db 0                   ; which pod fires next
+fl_on    dw MAXFL dup(0)        ; 0 free, 1 falling, 2 burning on the floor
+fl_x     dw MAXFL dup(0)        ; world x of its middle
+fl_y     dw MAXFL dup(0)        ; screen y of its top
+fl_vx    dw MAXFL dup(0)        ; missile speed sideways (pixels per frame)
+fl_vy    dw MAXFL dup(0)        ; missile speed downwards
+fl_ty    dw MAXFL dup(0)        ; missile kind: 0 aimed, 1 straight down, 2 spread, 3 heavy
+ex_r     dw 0                   ; explosion radius being drawn
+ex_cx    dw 0                   ; explosion middle column (screen)
+ch_wx    dw 0                   ; world x of the pod that just fired
+mis_col  db 1,3,12,10,2         ; missile: white head, grey body, orange / gold exhaust
+exp_col  db 14,10,2             ; explosion: red, orange, gold
+fl_t     dw MAXFL dup(0)        ; frames in the current state
+; ---------------- character / enemy selection (see SELECT.INC) ----------------
+fnamerob   db "ROBIN.BIN",0      ; Robin idle + run frames (a sprite atlas like the one in STAGE.BIN)
+fnamerob2  db "ROBIN2.BIN",0     ; Robin punch / throw pose / jump kick pictures (45120 bytes, same cells as Batman's atlas 2)
+fnamesel   db "SELECT.BIN",0   ; 384 palette bytes (slots 64..191) + Batman (37x57), Robin (58x114), Catwoman (128x96) + Penguin (128x96) pictures
+player_sel db 0                 ; hero the player chose: 0 = BATMAN, 1 = ROBIN
+enemy_sel  db 0                 ; boss the player chose: 0 = THE JOKER, 1 = CATWOMAN, 2 = THE PENGUIN
+sel_mode   db 0                 ; menu on screen: 0 = hero, 1 = enemy
+sel_cur    db 0                 ; highlighted card (0 = left, 1 = middle / right)
+sel_n      db 2                 ; number of cards on screen: hero menu 2, enemy menu 3
+card_w     dw 136               ; width of one card: hero menu 136, enemy menu 100
+card_base  dw 0                 ; byte offset into card_x: 0 = the two-card row, 4 = the three-card row
+pic_skip   dw 0                 ; source bytes to skip after every row of SelBlit1 (cropped pictures)
+sel_pos    db 0                 ; card being drawn
+sel_conf   db 0                 ; 1 = ENTER pressed (fast flash)
+sel_ok     db 0                 ; 1 = SELECT.BIN loaded
+sel_cx     dw 0                 ; screen x of the card being drawn
+sel_col    dw 2                 ; highlight color of this frame
+selseg     dw 0                 ; segment of the portraits (re-uses bufseg2)
+pic_x      dw 0                 ; picture blit variables
+pic_y      dw 0
+pic_w      dw 0
+pic_h      dw 0
+pic_seg    dw 0
+pic_off    dw 0
+card_x     dw 14,170               ; two cards
+           dw 6,110,214            ; three cards
+lRobin     db "ROBIN",0
+sSelHero   db "CHOOSE YOUR HERO",0
+sSelFoe    db "CHOOSE YOUR ENEMY",0
+sSelHint   db "ARROWS:CHOOSE  ENTER:OK  ESC:BACK",0
+sdB1 db "THE DARK KNIGHT OF GOTHAM CITY",0
+sdB2 db "PUNCH, KICK, BATARANG AND BOMB",0
+sdR1 db "THE BOY WONDER",0
+sdR2 db "PUNCH, DIVE KICK AND BATARANG",0
+sdJ1 db "THE CLOWN PRINCE OF CRIME",0
+sdJ2 db "PISTOL, TOMMY GUN, SHOTGUN, BOMB",0
+sdC1 db "THE CAT BURGLAR OF GOTHAM CITY",0
+sdC2 db "FAST: CLAWS, KICK AND WHIP LASH",0
+sdP1 db "THE GENTLEMAN OF CRIME",0
+sdP2 db "UMBRELLA GUN, JAB, BLAST AND LUNGE",0
+sel_name dw offset lBatman,offset lRobin,offset lJoker,offset lCat,offset lPeng
+sel_d1   dw offset sdB1,offset sdR1,offset sdJ1,offset sdC1,offset sdP1
+sel_d2   dw offset sdB2,offset sdR2,offset sdJ2,offset sdC2,offset sdP2
+; Robin: Batman's palette index -> Robin's index (colors 16..31 = rob_pal); 0 stays 0
+rob_map label byte
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 16,16,16,25,25,25,25,25,25,25,25,17,25,25,25,25
+    db 25,16,16,17,25,25,27,17,27,17,17,27,27,27,27,16
+    db 16,16,16,16,16,25,16,27,27,17,17,17,17,17,17,27
+    db 27,29,17,17,17,17,17,17,17,17,17,17,27,17,17,17
+    db 17,16,16,16,16,16,16,16,16,16,27,27,27,16,27,16
+    db 17,17,17,17,29,29,29,29,29,29,29,29,29,31,29,17
+    db 17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17
+    db 17,17,17,17,17,17,17,17,16,16,16,16,16,16,31,31
+    db 29,29,31,31,31,31,31,31,31,31,17,17,17,17,17,31
+    db 31,31,31,31,29,31,31,31,31,31,31,31,31,29,29,31
+    db 31,31,31,31,31,31,31,31,31,31,29,29,29,29,29,31
+    db 31,29,31,31,31,31,31,31,31,31,31,31,31,31,31,31
+rob_pal label byte
+    db 31,18, 5     ; slot 16
+    db  9,13, 6     ; slot 17
+    db  1,17, 3     ; slot 18
+    db  1,17, 4     ; slot 19
+    db  1,17, 3     ; slot 20
+    db  1,10, 3     ; slot 21
+    db  1, 9, 3     ; slot 22
+    db  1, 9, 3     ; slot 23
+    db  1,14, 2     ; slot 24
+    db 34, 4, 2     ; slot 25
+    db 20, 1, 1     ; slot 26
+    db 13, 4, 2     ; slot 27
+    db  3, 8, 4     ; slot 28
+    db  4, 5, 5     ; slot 29
+    db  1, 3, 3     ; slot 30
+    db  2, 2, 4     ; slot 31
+; Robin sprite table (atlas x, atlas y, w, h, anchor x, screen y): idle + 14 run frames, copied over spr_tab 0..14 when ROBIN.BIN is found
+rob_tab label word
+    dw 0,0,49,64,23,116
+    dw 50,0,64,66,33,109
+    dw 50,0,64,66,33,109
+    dw 115,0,65,67,32,108
+    dw 115,0,65,67,32,108
+    dw 181,0,66,70,33,110
+    dw 181,0,66,70,33,110
+    dw 248,0,66,67,33,113
+    dw 248,0,66,67,33,113
+    dw 0,71,48,68,22,112
+    dw 0,71,48,68,22,112
+    dw 49,71,66,66,33,109
+    dw 49,71,66,66,33,109
+    dw 116,71,66,69,32,111
+    dw 116,71,66,69,32,111
 ; label offset, label x  (indexed by speaker id - 1)
 spk_tab dw offset lAlfred,21
         dw offset lBruce,13
@@ -514,6 +691,7 @@ script label byte
     dw 0,offset t16a,offset t16b
     db M_BLACK,S_BATMAN
     dw 0,offset t17a,offset t17b
+script_final label byte                 ; ENTER jumps here (last conversation)
     db M_BLACK,S_ALFRED
     dw 0,offset t18a,offset t18b
     db M_EQUIP,S_NONE                   ; equipment on the monitor (auto)
@@ -528,8 +706,15 @@ start:
     mov ds,ax
 
     ; shrink our memory block, then allocate a 64000-byte buffer
-    mov bx,0F40h                ; image is 3894 paragraphs (was 1000h = wasted 200)
-    mov ah,4Ah                  ; ES = PSP at program start
+    mov ax,ss                   ; size of our program image, worked out by the program itself
+    mov bx,sp                   ; (the old fixed 0F40h became too small when code was added)
+    add bx,15
+    shr bx,4
+    add bx,ax                   ; end of the stack = end of the image (paragraph)
+    mov ax,es                   ; ES = PSP at program start
+    sub bx,ax                   ; bx = image size in paragraphs
+    inc bx                      ; 1 paragraph of safety
+    mov ah,4Ah
     int 21h
     mov bx,0FA0h                ; 4000 paragraphs = 64000 bytes
     mov ah,48h
@@ -615,11 +800,18 @@ t_go:
     mov byte ptr [curmon],0FFh
     mov byte ptr [skipf],0
     call FadeIn
+    mov byte ptr [jumpf],0
+    call FlushKeys              ; ignore the ENTER that left the title / amused card
 
     mov di,offset script
 cs_loop:
     cmp byte ptr [di],0FFh
     je cs_done
+    mov byte ptr [canjmp],0     ; ENTER may skip only before the last conversation
+    cmp di,offset script_final
+    jae cs_nj
+    mov byte ptr [canjmp],1
+cs_nj:
     mov al,[di]                 ; monitor id
     cmp al,[curmon]
     je cs_same
@@ -640,22 +832,29 @@ cs_type:
     call TypeLines
     cmp byte ptr [skipf],1
     je cs_done
-    xor ah,ah                   ; wait for a key
-    int 16h
-    cmp ah,1
-    jne cs_chk
-    mov byte ptr [skipf],1
+    cmp byte ptr [jumpf],0
+    jne cs_chk                  ; ENTER already pressed: no delay
+    call PageDelay              ; auto-advance after a short pause
 cs_chk:
     cmp byte ptr [skipf],1
     je cs_done
+    cmp byte ptr [jumpf],0
+    je cs_next
+    mov byte ptr [jumpf],0      ; ENTER: jump straight to the last conversation
+    mov di,offset script_final
+    jmp cs_loop
+cs_next:
     add di,8
     jmp cs_loop
 
 cs_done:
     call FadeOut
+    call FlushKeys              ; queued ENTERs must not reach the hero menu
     mov word ptr [drawseg],0A000h
     RECTF 0,0,320,200,0
-    call StartGame              ; placeholder for the gameplay (Phase 1)
+    call CharSelect             ; NEW: hero menu -> enemy menu (SELECT.INC)
+    jc quit                     ; ESC in the hero menu = leave the game
+    call StartGame              ; plays [player_sel] against [enemy_sel]
 
 quit:
     mov ax,3                    ; back to text mode
@@ -707,6 +906,57 @@ BAR_LIFE  EQU 40                ; batarang flies this many frames at most
 
 ; ---- duel settings ----
 FIGHT_WX    EQU 700             ; the duel starts when Batman walks past this world x
+STAGE2_CAM  EQU 640             ; stage 2: camera x = street screen 2 exactly (STAGE2.BIN goes there)
+CAT_W       EQU 80              ; ENEMY2.BIN: every picture is 80 x 64, 0 = transparent
+CAT_H       EQU 64
+CAT_ANCH    EQU 40              ; column of her body inside every picture
+CAT_BYTES   EQU 8*CAT_W*CAT_H   ; 40960 (the pictures live in street screen 3, which stage 2 does not use)
+WHIP_W      EQU 144             ; her 3 whip pictures (after the 8 above in ENEMY2.BIN) are 144 x 64, 0 = transparent
+WHIP_ANCH   EQU 108             ; column of her body inside a whip picture (the whip trails out to the left)
+WHIP_BYTES  EQU 3*WHIP_W*CAT_H  ; 27648 (they live in street screen 4, which stage 2 does not use either)
+WHIP_REACH  EQU 100             ; the lash hits Batman when he is this close (x) and in front of her
+WHIP_RANGE  EQU 88              ; she walks up to this distance before she starts the wind-up
+WHIP_HITF   EQU 3               ; strike frame where the whip is fully out and the lash lands
+WHIP_WIND   EQU 4               ; her whip wind-up frames (the shared table says 16)
+WHIP_STRIKE EQU 5               ; her whip strike frames (the shared table says 10)
+CAT_QUICK   EQU 10             ; she rests this many frames less than the Joker between attacks / weapon changes
+EXTRA_BYTES EQU 6*WHIP_W*CAT_H  ; 55296: the 3 whip pictures + the 3 claw pictures (same 144 x 64 size, same anchor), poses 8..13
+CLAW_REACH  EQU 52              ; her claw slash hits Batman when he is this close (x) and in front of her
+CLAW_RANGE  EQU 44              ; she walks right up to this distance before she starts the claw wind-up
+CLAW_HITF   EQU 1               ; strike frame where the slash lands
+CLAW_FOLLOW EQU 3               ; strike frame where the slash picture gives way to the lunge picture
+CLAW_WIND   EQU 3               ; her claw wind-up frames (the shared table says 12 for the tommy gun)
+CLAW_STRIKE EQU 5               ; her claw strike frames (the shared table says 16)
+WHIP_JUMP   EQU 10              ; Batman in the air this high is safe: the whip passes under him
+; ---- the Penguin's UMBRELLA RIDE and the CHOPPER (pictures in PENFLY.BIN, tables in PENFLY.INC) ----
+PF_W        EQU 64              ; PENFLY.BIN: 5 flying Penguin pictures of 64 x 64 (palette 48..58), 0 = transparent
+PF_H        EQU 64
+PF_N        EQU 5
+PF_BYTES    EQU PF_N*PF_W*PF_H  ; 20480 (they live at the end of street screen 3, behind the 8 normal pictures)
+CH_W        EQU 112             ; then the chopper picture 112 x 56 (palette 49 + 59..63)
+CH_H        EQU 56
+CH_BYTES    EQU CH_W*CH_H       ; 6272 (end of street screen 4, behind the whip and claw pictures)
+RIDE_ALT    EQU 66              ; flying height above the ground
+RIDE_RISE   EQU 14              ; frames he takes to lift off
+RIDE_GLIDE  EQU 110             ; frames he sweeps over the arena on his umbrella (nothing can hurt him)
+DIVE_LEN    EQU 14              ; frames of the dive onto Batman
+RIDE_CD     EQU 80              ; frames before he may ride the umbrella again
+PEN_WIND    EQU 3               ; Penguin: wind-up frames before an attack (the shared table says 7..10)
+PEN_STRIKE  EQU 8               ; Penguin: strike frames
+PEN_SPEED   EQU 5               ; Penguin: walking speed
+MIS_Y       EQU 168             ; missiles blow up when they reach this row (the floor)
+EXPL_LEN    EQU 14              ; frames an explosion lasts
+MIS_REACH   EQU 14              ; Batman standing this close (x) to an explosion is hurt (heavy missile: +10)
+RIDE_LANDR  EQU 36              ; the dive hurts Batman when he is this close (x) and not jumping
+CH_SPD      EQU 3               ; chopper pixels per frame
+CH_LEFT     EQU 50              ; it turns round here ...
+CH_RIGHT    EQU 270             ; ... and here (it patrols over the arena until the Penguin is down)
+CH_RATE     EQU 20              ; frames between its missile salvos
+CH_Y        EQU 40              ; chopper top row
+FL_AIR      EQU 14              ; frames a fire ball needs to drop from the pod to the floor
+FL_Y        EQU 168             ; top row of a fire burning on the floor
+FL_LIFE     EQU 190             ; frames a fire burns
+FL_REACH    EQU 10              ; Batman standing this close (x) to a fire burns
 ARENA_L     EQU 30              ; arena limits, screen x
 ARENA_R     EQU 290
 PUNCH_DMG   EQU 4               ; damage to the Joker (his health = TUBE_H = 37)
@@ -727,11 +977,12 @@ SFX_PARAS   EQU SFX_BUF/16
 FACE_GAP    EQU 90              ; round start: Joker stands this far in front of Batman (face to face)
 FACE_BX     EQU 120             ; round 2/3: Batman's screen x at the start of the round
 E_SPEED     EQU 3               ; Joker walking speed
+CAT_SPEED   EQU 5               ; Catwoman walks faster
 E_RANGE     EQU 140             ; he stops and shoots from this distance
 E_WIND      EQU 14              ; wind-up frames (the warning)
 E_STRIKE    EQU 8               ; strike frames
 E_HURT      EQU 12              ; stagger frames
-E_CD        EQU 36              ; base pause between attacks (+ random 0..31)
+E_CD        EQU 22              ; base pause between attacks (+ random 0..31)
 E_REACH     EQU 66              ; distance his punch can hit
 E_DMG       EQU 4               ; damage to Batman (NORMAL)
 E_DMG_HARD  EQU 6               ; damage to Batman (HARD)
@@ -751,7 +1002,7 @@ JD_HGT      EQU 48              ; Joker jump: height in pixels
 JD_H4       EQU JD_HGT*4
 JD_SPD      EQU 5               ; Joker jump: pixels per frame sideways (5 x 22 = about 110 pixels)
 JD_CD       EQU 45              ; frames before he may jump again
-BURST_GAP   EQU 5               ; tommy gun: frames between the bullets of one burst
+BURST_GAP   EQU 3               ; tommy gun: frames between the bullets of one burst
 SHOT_LIFE   EQU 13              ; shotgun blast: frames it flies (short range)
 BAR_W       EQU 111             ; width of his health bar in pixels
 JB_AIR      EQU 16              ; frames his bomb is in the air (it is thrown to land on Batman)
@@ -773,6 +1024,7 @@ StartGame proc near
     call LoadJump               ; jump pictures (silently skipped when missing)
     call UseGamePal
     call UseJokerSprPal         ; palette slots 48.. for the Joker sprite
+    call ApplyHero              ; Robin chosen: recolor all hero sprites + HUD name (SELECT.INC)
     mov word ptr [drawseg],0A000h
     mov word ptr [cam_x],FIGHT_WX-CAM_LEAD   ; skip the street run: start right at the Joker's arena
     mov word ptr [wx],FIGHT_WX
@@ -811,6 +1063,15 @@ sg_clb:
     mov byte ptr [k_sp],0
     mov byte ptr [sp_lock],0
     mov byte ptr [fight_on],0
+    mov byte ptr [enemy_no],1   ; every new game starts against the Joker
+    mov byte ptr [cat_on],0
+    mov byte ptr [pen_on],0
+    mov byte ptr [pen_fly],0
+    mov byte ptr [cat_whip],0
+    mov word ptr [e_name],offset lJoker
+    mov word ptr [cat_fname],offset fnamecat
+    mov byte ptr [f_result],0
+    mov byte ptr [win_seq],0
     call ClearBullets
     mov word ptr [bk_t],0
     mov byte ptr [fphase],0
@@ -823,7 +1084,13 @@ sg_clb:
     mov word ptr [jofs],0
     mov word ptr [ofs_y],0
     call InstallKbd
-    call FightTick              ; start the duel now, so ROUND 1 and the Joker show from the first frame
+    call FightTick              ; start the duel now, so ROUND 1 and the enemy show from the first frame
+    cmp byte ptr [enemy_sel],0  ; Catwoman (1) or the Penguin (2) chosen: stage 2 + that boss fight
+    je sg_foe
+    call StartStage2
+    xor al,al                   ; screen is still black: keep her colors dark until FadeIn
+    call SetPal
+sg_foe:
     call RenderGame
     mov ax,[bufseg]
     call CopyBuf
@@ -1165,10 +1432,14 @@ kb_7:
 kb_8:
     cmp bl,25h                  ; K = bomb
     jne kb_9
+    cmp byte ptr [player_sel],1 ; Robin has no bomb: the key is ignored
+    je kb_9
     mov [k_i],ah
 kb_9:
     cmp bl,2Dh                  ; X = roll / crawl
     jne kb_10
+    cmp byte ptr [player_sel],1 ; Robin does not roll / crawl: the key is ignored
+    je kb_10
     mov [k_x],ah
 kb_10:
     cmp bl,39h                  ; SPACE = jump
@@ -1283,9 +1554,16 @@ DrawOneBarang proc near         ; SI = slot number x 2
     add di,dx                   ; di = y*320
     mov cx,[bar_t+si]
     mov si,offset bar_img
+    cmp byte ptr [player_sel],1 ; Robin throws his own green ball
+    jne db_n1
+    mov si,offset bar_rimg
+db_n1:
     test cx,2                   ; spin: swap the two pictures
     jz db_a
     mov si,offset bar_img2
+    cmp byte ptr [player_sel],1
+    jne db_a
+    mov si,offset bar_rimg2
 db_a:
     mov dx,5                    ; rows
 db_row:
@@ -2660,6 +2938,7 @@ rr_ej:
     mov word ptr [binv],0
     mov byte ptr [kick_hit],0
     call ClearBullets
+    call PenReset               ; Penguin: chopper away, fires out
     mov byte ptr [e_hits],0
     mov word ptr [e_hf],0
     mov word ptr [e_dcd],0
@@ -2701,6 +2980,1246 @@ rr_m:
     ret
 ResetRound endp
 
+; ---- read STAGE2.BIN into street screen 2 (if the file is missing the old street stays) ----
+LoadStage2 proc near
+    push ax
+    push bx
+    push cx
+    push dx
+    mov dx,offset fnamest2
+    mov ax,3D00h
+    int 21h
+    jc ls2_x
+    mov bx,ax                   ; file handle
+    push ds
+    mov ax,[stseg+4]            ; street screen 2 (the Joker street is not needed any more)
+    mov ds,ax
+    xor dx,dx
+    mov cx,64000
+    mov ah,3Fh
+    int 21h
+    pop ds
+    mov ah,3Eh                  ; close
+    int 21h
+ls2_x:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+LoadStage2 endp
+
+; ---- read ENEMY2.BIN: 33 palette bytes, then the pictures into street screen 3 ----
+LoadCat proc near
+    push ax
+    push bx
+    push cx
+    push dx
+    mov byte ptr [cat_on],0
+    mov byte ptr [cat_whip],0
+    mov dx,[cat_fname]          ; ENEMY2.BIN or ENEMY3.BIN
+    mov ax,3D00h
+    int 21h
+    jc lcat_x
+    mov bx,ax                   ; file handle
+    mov dx,offset cat_pal
+    mov cx,33
+    mov ah,3Fh
+    int 21h
+    push ds
+    mov ax,[stseg+6]            ; street screen 3
+    mov ds,ax
+    xor dx,dx
+    mov cx,CAT_BYTES
+    mov ah,3Fh
+    int 21h
+    pop ds
+    push ds
+    mov ax,[stseg+8]            ; street screen 4: her whip pictures follow in the same file
+    mov ds,ax
+    xor dx,dx
+    mov cx,EXTRA_BYTES
+    mov ah,3Fh
+    int 21h
+    pop ds
+    cmp ax,EXTRA_BYTES          ; an old ENEMY2.BIN (without the whip and claw pictures): she uses her normal attack picture
+    jne lcat_nw
+    mov byte ptr [cat_whip],1
+lcat_nw:
+    mov ah,3Eh                  ; close
+    int 21h
+    mov byte ptr [cat_on],1
+    call UseCatPal
+lcat_x:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+LoadCat endp
+
+; ---- her 11 colors into palette slots 48..58 (working palette + the screen now) ----
+UseCatPal proc near
+    push ax
+    push cx
+    push dx
+    push si
+    push di
+    push es
+    push ds
+    pop es
+    cld
+    mov si,offset cat_pal
+    mov di,offset palbuf+144
+    mov cx,33
+    rep movsb
+    mov si,offset cat_pal
+    mov dx,3C8h
+    mov al,48
+    out dx,al
+    inc dx
+    mov cx,33
+    rep outsb
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop ax
+    ret
+UseCatPal endp
+
+; ---- which of her pictures to show: cat_pose from the enemy state ----
+CatPose proc near
+    push ax
+    xor ax,ax                   ; 0 = stand
+    cmp byte ptr [e_st],0
+    jne cp_1
+    test word ptr [e_walk],8    ; walking: second picture every few frames
+    jz cp_x
+    mov ax,1
+    jmp cp_x
+cp_1:
+    cmp byte ptr [e_st],1
+    jne cp_2
+    mov ax,2                    ; wind-up
+    cmp byte ptr [cat_whip],0
+    je cp_x
+    cmp byte ptr [e_weap],3
+    jne cp_c1
+    mov ax,8                    ; whip lash coming: she cocks her arm, whip curled at her belt
+    jmp cp_x
+cp_c1:
+    cmp byte ptr [e_weap],1
+    jne cp_x
+    mov ax,11                   ; claws: arm drawn back, claws out
+    jmp cp_x
+cp_2:
+    cmp byte ptr [e_st],2
+    jne cp_3
+    mov ax,3                    ; attack
+    cmp byte ptr [cat_whip],0
+    je cp_x
+    cmp byte ptr [e_weap],3
+    jne cp_c2
+    mov ax,9                    ; whip swinging out ...
+    cmp word ptr [e_tm],WHIP_HITF
+    jb cp_x
+    mov ax,10                   ; ... and fully out: this is the frame it hits
+    jmp cp_x
+cp_c2:
+    cmp byte ptr [e_weap],1
+    jne cp_x
+    mov ax,12                   ; claws: the slash
+    cmp word ptr [e_tm],CLAW_FOLLOW
+    jb cp_x
+    mov ax,13                   ; ... then she lunges through
+    jmp cp_x
+cp_3:
+    cmp byte ptr [e_st],3
+    jne cp_5
+    mov ax,4                    ; hurt
+    jmp cp_x
+cp_5:
+    cmp byte ptr [e_st],5
+    jne cp_6
+    mov ax,5                    ; dash back
+    jmp cp_x
+cp_6:
+    cmp byte ptr [e_st],8
+    je cp_6b
+    cmp byte ptr [e_st],6
+    jne cp_x
+cp_6b:
+    mov ax,6                    ; jump (also the umbrella ride when PENFLY.BIN is missing)
+cp_x:
+    mov [cat_pose],ax
+    pop ax
+    ret
+CatPose endp
+
+; ---- paint picture [cat_pose] of ENEMY2.BIN into the back buffer
+;      [js_sx] = screen x of the first pixel of each row, [js_y] = top row,
+;      [js_flip] = 1 to run right to left, [js_flash] = silhouette color (0 = real colors) ----
+DrawCatSpr proc near
+    cmp word ptr [cat_pose],8
+    jb dcat_std
+    jmp DrawWhipSpr             ; pictures 8..10 are the wide whip pictures
+dcat_std:
+    pusha
+    push ds
+    push es
+    cld
+    mov ax,[cat_pose]
+    mov bx,CAT_W*CAT_H
+    mul bx                      ; ax = offset of the picture
+    mov si,ax
+    mov bx,[js_sx]
+    mov dx,[js_y]
+    mov di,dx
+    shl di,6
+    shl dx,8
+    add di,dx                   ; di = y*320
+    mov bp,1
+    cmp byte ptr [js_flip],0
+    je dcat_go
+    mov bp,-1
+dcat_go:
+    mov ax,[bufseg]
+    mov es,ax
+    mov ah,[js_flash]           ; ah = silhouette color
+    mov ds,[stseg+6]            ; from here on DS = the pictures (no variables)
+    mov dx,CAT_H
+dcat_row:
+    push bx
+    push di
+    mov cx,CAT_W
+dcat_px:
+    lodsb
+    or al,al
+    jz dcat_skip
+    cmp bx,320
+    jae dcat_skip                ; off screen (also catches negative x)
+    or ah,ah
+    jz dcat_put
+    mov al,ah
+dcat_put:
+    mov es:[di+bx],al
+dcat_skip:
+    add bx,bp
+    loop dcat_px
+    pop di
+    pop bx
+    add di,320
+    dec dx
+    jnz dcat_row
+    pop es
+    pop ds
+    popa
+    ret
+DrawCatSpr endp
+
+; ---- same as DrawCatSpr for her whip pictures: 144 wide, from street screen 4 ----
+;      [cat_pose] = 8, 9 or 10;  [js_sx], [js_y], [js_flip], [js_flash] as above ----
+DrawWhipSpr proc near
+    pusha
+    push ds
+    push es
+    cld
+    mov ax,[cat_pose]
+    sub ax,8
+    mov bx,WHIP_W*CAT_H
+    mul bx                      ; ax = offset of the picture
+    mov si,ax
+    mov bx,[js_sx]
+    mov dx,[js_y]
+    mov di,dx
+    shl di,6
+    shl dx,8
+    add di,dx                   ; di = y*320
+    mov bp,1
+    cmp byte ptr [js_flip],0
+    je dwh_go
+    mov bp,-1
+dwh_go:
+    mov ax,[bufseg]
+    mov es,ax
+    mov ah,[js_flash]           ; ah = silhouette color
+    mov ds,[stseg+8]            ; from here on DS = the whip pictures (no variables)
+    mov dx,CAT_H
+dwh_row:
+    push bx
+    push di
+    mov cx,WHIP_W
+dwh_px:
+    lodsb
+    or al,al
+    jz dwh_skip
+    cmp bx,320
+    jae dwh_skip                ; off screen (also catches negative x)
+    or ah,ah
+    jz dwh_put
+    mov al,ah
+dwh_put:
+    mov es:[di+bx],al
+dwh_skip:
+    add bx,bp
+    loop dwh_px
+    pop di
+    pop bx
+    add di,320
+    dec dx
+    jnz dwh_row
+    pop es
+    pop ds
+    popa
+    ret
+DrawWhipSpr endp
+
+; ---- her whip lands (strike frame WHIP_HITF): it hurts Batman when he is within reach, in front of her,
+;      and not high in the air (the bomb she used to throw is gone) ----
+CatWhipHit proc near
+    push ax
+    mov ax,[wx]
+    sub ax,[e_x]                ; > 0: Batman is on her right
+    cmp byte ptr [e_dir],0
+    jne cwh_l
+    or ax,ax                    ; she faces right: he must be on her right
+    js cwh_x
+    jmp cwh_d
+cwh_l:
+    or ax,ax                    ; she faces left: he must be on her left
+    jns cwh_x
+    neg ax
+cwh_d:
+    cmp ax,WHIP_REACH
+    jg cwh_x
+    cmp word ptr [binv],0
+    jne cwh_x                   ; still protected after the last hit
+    cmp word ptr [jofs],WHIP_JUMP
+    jge cwh_x                   ; jumping: the whip passes under him
+    mov ax,4                    ; damage = bdmg[3] (the old bomb slot), HARD adds 2
+    call BatShot
+cwh_x:
+    pop ax
+    ret
+CatWhipHit endp
+
+; ---- her claw slash lands (strike frame CLAW_HITF): same rules as the whip, but only at close range ----
+CatClawHit proc near
+    push ax
+    mov ax,[wx]
+    sub ax,[e_x]                ; > 0: Batman is on her right
+    cmp byte ptr [e_dir],0
+    jne ccl_l
+    or ax,ax
+    js ccl_x
+    jmp ccl_d
+ccl_l:
+    or ax,ax
+    jns ccl_x
+    neg ax
+ccl_d:
+    cmp ax,CLAW_REACH
+    jg ccl_x
+    cmp word ptr [binv],0
+    jne ccl_x
+    cmp word ptr [jofs],WHIP_JUMP
+    jge ccl_x                   ; jumping over her: the slash misses
+    mov ax,4                    ; damage = bdmg[3], HARD adds 2
+    call BatShot
+ccl_x:
+    pop ax
+    ret
+CatClawHit endp
+
+; ---- Batman beat the Joker: start the duel against enemy 2 on the new background ----
+StartStage2 proc near
+    push ax
+    call LoadStage2             ; new background
+    cmp byte ptr [enemy_sel],2
+    jne sst2_nb
+    call LoadPenBg              ; the Penguin fights in front of his own background
+sst2_nb:
+    mov word ptr [cat_fname],offset fnamecat
+    cmp byte ptr [enemy_sel],2  ; the Penguin: ENEMY3.BIN instead of ENEMY2.BIN
+    jne sst2_a
+    mov word ptr [cat_fname],offset fnamepeng
+sst2_a:
+    call LoadCat                ; his / her pictures + colors (if the file is missing the old enemy stays)
+    mov byte ptr [pen_on],0
+    mov byte ptr [pen_fly],0
+    cmp byte ptr [enemy_sel],2
+    jne sst2_np
+    mov byte ptr [pen_on],1     ; the Penguin: umbrella ride + chopper
+    call LoadPenFly
+sst2_np:
+    mov byte ptr [enemy_no],2
+    mov word ptr [e_name],offset lCat
+    cmp byte ptr [enemy_sel],2
+    jne sst2_b
+    mov word ptr [e_name],offset lPeng
+sst2_b:
+    mov word ptr [fcam],STAGE2_CAM
+    mov word ptr [cam_x],STAGE2_CAM
+    mov ax,STAGE2_CAM
+    add ax,FACE_BX
+    mov [wx],ax                 ; Batman steps to his mark on the new screen
+    mov byte ptr [f_round],1    ; round and win counters start again
+    mov byte ptr [bwins],0
+    mov byte ptr [ewins],0
+    mov byte ptr [f_result],0
+    mov byte ptr [win_seq],0
+    call ResetRound             ; full health, ROUND 1 banner, fighters face to face
+    pop ax
+    ret
+StartStage2 endp
+
+; ============================================================
+;  THE PENGUIN'S UMBRELLA RIDE + THE CHOPPER (from the gameplay video)
+; ============================================================
+
+; ---- the Penguin's own background: PENBG.BIN = color count, 48 colors (6 bit), 64000 pixels (palette 64..) ----
+LoadPenBg proc near
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push es
+    mov dx,offset fnamepbg
+    mov ax,3D00h
+    int 21h
+    jc lpb_x                    ; no file: the normal stage 2 background stays
+    mov bx,ax
+    mov dx,offset pbg_pal
+    mov cx,145
+    mov ah,3Fh
+    int 21h
+    cmp ax,145
+    jne lpb_bad
+    push ds
+    mov ax,[stseg+4]            ; street screen 2
+    mov ds,ax
+    xor dx,dx
+    mov cx,64000
+    mov ah,3Fh
+    int 21h
+    pop ds
+    cmp ax,64000
+    jne lpb_bad
+    xor ch,ch
+    mov cl,[pbg_pal]            ; colors -> palette slots 64.. (working palette + the screen now)
+    mov ax,cx
+    shl cx,1
+    add cx,ax                   ; bytes = colors * 3
+    push ds
+    pop es
+    cld
+    mov si,offset pbg_pal+1
+    mov di,offset palbuf+192
+    push cx
+    rep movsb
+    pop cx
+    mov si,offset pbg_pal+1
+    mov dx,3C8h
+    mov al,64
+    out dx,al
+    inc dx
+    rep outsb
+lpb_bad:
+    mov ah,3Eh
+    int 21h
+lpb_x:
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+LoadPenBg endp
+
+; ---- read PENFLY.BIN: 15 palette bytes, 5 flying pictures (end of street screen 3), chopper picture (end of screen 4) ----
+LoadPenFly proc near
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push es
+    mov byte ptr [pen_fly],0
+    mov dx,offset fnamepfly
+    mov ax,3D00h
+    int 21h
+    jc lpf_x
+    mov bx,ax                   ; file handle
+    mov dx,offset pen_pal
+    mov cx,15
+    mov ah,3Fh
+    int 21h
+    push ds
+    mov ax,[stseg+6]
+    mov ds,ax
+    mov dx,CAT_BYTES
+    mov cx,PF_BYTES
+    mov ah,3Fh
+    int 21h
+    pop ds
+    cmp ax,PF_BYTES
+    jne lpf_bad
+    push ds
+    mov ax,[stseg+8]
+    mov ds,ax
+    mov dx,EXTRA_BYTES
+    mov cx,CH_BYTES
+    mov ah,3Fh
+    int 21h
+    pop ds
+    cmp ax,CH_BYTES
+    jne lpf_bad
+    mov byte ptr [pen_fly],1
+    push ds
+    pop es
+    cld
+    mov si,offset pen_pal       ; chopper colors -> palette slots 59..63 (working palette + the screen now)
+    mov di,offset palbuf+177
+    mov cx,15
+    rep movsb
+    mov si,offset pen_pal
+    mov dx,3C8h
+    mov al,59
+    out dx,al
+    inc dx
+    mov cx,15
+    rep outsb
+lpf_bad:
+    mov ah,3Eh                  ; close
+    int 21h
+lpf_x:
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+LoadPenFly endp
+
+; ---- new round: chopper away, no fires, first ride a little later ----
+PenReset proc near
+    push si
+    mov word ptr [p_cd],45
+    mov byte ptr [ch_st],0
+    mov word ptr [ch_t],20
+    mov word ptr [ch_fl],0
+    xor si,si
+prs_l:
+    mov word ptr [fl_on+si],0
+    add si,2
+    cmp si,MAXFL*2
+    jb prs_l
+    pop si
+    ret
+PenReset endp
+
+; ---- he grabs the umbrella and lifts off ----
+PenStartRide proc near
+    push ax
+    mov byte ptr [e_st],8
+    mov word ptr [e_tm],0
+    mov word ptr [e_jy],0
+    mov word ptr [e_jvx],4      ; sweeps first in the direction of Batman
+    cmp byte ptr [e_dir],0
+    je psr_a
+    mov word ptr [e_jvx],-4
+psr_a:
+    mov al,10                   ; whoosh
+    call PlaySfx
+    pop ax
+    ret
+PenStartRide endp
+
+; ---- the dive ends: it hurts Batman when he is under him and not jumping; then the Penguin staggers (open for a blow) ----
+PenLand proc near
+    push ax
+    mov ax,[wx]
+    sub ax,[e_x]
+    jns pnl_p
+    neg ax
+pnl_p:
+    cmp ax,RIDE_LANDR
+    jg pnl_n
+    cmp word ptr [binv],0
+    jne pnl_n
+    cmp word ptr [jofs],WHIP_JUMP
+    jge pnl_n
+    mov ax,4                    ; same damage as the lunge
+    call BatShot
+pnl_n:
+    mov al,12                   ; thud
+    call PlaySfx
+    mov byte ptr [e_st],3
+    mov word ptr [e_tm],0
+    mov byte ptr [e_hits],0
+    mov word ptr [p_cd],RIDE_CD
+    pop ax
+    ret
+PenLand endp
+
+; ---- once per fight frame: the chopper flies over, fires, the fires fall and burn ----
+PenTick proc near
+    pusha
+    cmp byte ptr [pen_on],0
+    je ptk_x
+    cmp word ptr [p_cd],0
+    je ptk_a
+    dec word ptr [p_cd]
+ptk_a:
+    inc word ptr [ch_n]
+    cmp word ptr [ch_fl],0
+    je ptk_b
+    dec word ptr [ch_fl]
+ptk_b:
+    cmp byte ptr [ch_st],0
+    jne ptk_pass
+    cmp word ptr [ch_t],0
+    je ptk_start
+    dec word ptr [ch_t]
+    jmp ptk_fl
+ptk_start:                      ; a new pass from a random side
+    mov byte ptr [ch_st],1
+    call Rand
+    mov byte ptr [ch_dir],0
+    mov word ptr [ch_x],-60
+    test ax,0100h
+    jz ptk_s2
+    mov byte ptr [ch_dir],1
+    mov word ptr [ch_x],380
+ptk_s2:
+    mov word ptr [ch_fire],12
+    jmp ptk_fl
+ptk_pass:                       ; patrols over the arena for the whole fight: turns round near the edges, never leaves
+    mov ax,[ch_x]
+    cmp byte ptr [ch_dir],0
+    jne ptk_l
+    add ax,CH_SPD
+    mov [ch_x],ax
+    cmp ax,CH_RIGHT
+    jl ptk_f
+    mov byte ptr [ch_dir],1
+    jmp ptk_f
+ptk_l:
+    sub ax,CH_SPD
+    mov [ch_x],ax
+    cmp ax,CH_LEFT
+    jg ptk_f
+    mov byte ptr [ch_dir],0
+ptk_f:
+    dec word ptr [ch_fire]
+    jnz ptk_fl
+    mov word ptr [ch_fire],CH_RATE
+    call ChopperFire
+ptk_fl:                         ; the missiles
+    xor si,si
+ptk_fn:
+    mov ax,[fl_on+si]
+    or ax,ax
+    jz ptk_fs
+    cmp ax,1
+    je ptk_fly
+    inc word ptr [fl_t+si]      ; exploding
+    cmp word ptr [fl_t+si],EXPL_LEN
+    jb ptk_fs
+    mov word ptr [fl_on+si],0
+    jmp ptk_fs
+ptk_fly:
+    mov ax,[fl_vx+si]
+    add [fl_x+si],ax
+    mov ax,[fl_vy+si]
+    add [fl_y+si],ax
+    cmp word ptr [fl_y+si],MIS_Y
+    jl ptk_fs
+    mov word ptr [fl_y+si],MIS_Y ; reached the floor: boom
+    mov word ptr [fl_on+si],2
+    mov word ptr [fl_t+si],0
+    mov al,12
+    call PlaySfx
+    cmp word ptr [hp],0
+    je ptk_fs
+    cmp word ptr [binv],0
+    jne ptk_fs
+    cmp word ptr [jofs],JB_JUMP
+    jge ptk_fs                  ; jumping: over the blast
+    mov ax,[fl_x+si]
+    sub ax,[wx]
+    jns ptk_hp
+    neg ax
+ptk_hp:
+    mov bx,MIS_REACH
+    cmp word ptr [fl_ty+si],3
+    jne ptk_hr
+    add bx,10                   ; the heavy missile has a bigger blast
+ptk_hr:
+    cmp ax,bx
+    jg ptk_fs
+    mov ax,2                    ; damage of the tommy gun slot
+    cmp word ptr [fl_ty+si],3
+    jne ptk_hd
+    mov ax,4                    ; heavy missile: as hard as the lunge
+ptk_hd:
+    call BatShot
+ptk_fs:
+    add si,2
+    cmp si,MAXFL*2
+    jb ptk_fn
+ptk_x:
+    popa
+    ret
+PenTick endp
+
+; ---- launch one missile: ax = start world x, cx = start y, dx = target world x, bx = frames to get there, di = kind ----
+SpawnMissile proc near
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push bp
+    mov bp,ax
+    xor si,si
+smi_f:
+    cmp word ptr [fl_on+si],0
+    je smi_got
+    add si,2
+    cmp si,MAXFL*2
+    jb smi_f
+    jmp smi_x                   ; no free slot
+smi_got:
+    mov [fl_x+si],bp
+    mov [fl_y+si],cx
+    mov [fl_ty+si],di
+    push bx
+    push cx
+    mov ax,dx
+    sub ax,bp                   ; sideways distance
+    cwd
+    idiv bx
+    mov [fl_vx+si],ax
+    pop cx
+    pop bx
+    mov ax,MIS_Y
+    sub ax,cx                   ; fall distance
+    cwd
+    idiv bx
+    cmp ax,3
+    jge smi_v
+    mov ax,3
+smi_v:
+    mov [fl_vy+si],ax
+    mov word ptr [fl_t+si],0
+    mov word ptr [fl_on+si],1
+smi_x:
+    pop bp
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+SpawnMissile endp
+
+; ---- a pod fires: muzzle flash + a salvo of missiles of a random kind ----
+;      0 aimed at Batman, 1 straight down, 2 spread of three, 3 slow heavy missile with a big blast
+ChopperFire proc near
+    pusha
+    mov ax,[ch_x]
+    cmp ax,8
+    jl cfr_x
+    cmp ax,312
+    jg cfr_x
+    xor byte ptr [ch_tg],1      ; pods fire in turn: left pod (12,34), right pod (100,48) of the picture
+    mov bx,12
+    mov cx,CH_Y+34
+    cmp byte ptr [ch_tg],0
+    je cfr_p
+    mov bx,100
+    mov cx,CH_Y+48
+cfr_p:
+    cmp byte ptr [ch_dir],0     ; the picture is mirrored when it flies left
+    je cfr_nm
+    mov ax,111
+    sub ax,bx
+    mov bx,ax
+cfr_nm:
+    mov ax,[ch_x]
+    sub ax,56
+    add ax,bx
+    mov [ch_fx],ax              ; flash
+    mov [ch_fy],cx
+    mov word ptr [ch_fl],FLASH_LEN
+    add ax,[cam_x]
+    mov [ch_wx],ax              ; world x of the pod
+    call Rand
+    shr ax,8
+    and ax,3
+    cmp ax,1
+    je cfr_k1
+    cmp ax,2
+    je cfr_k2
+    cmp ax,3
+    je cfr_k3
+    call Rand                   ; kind 0: aimed at Batman, a little off
+    shr ax,8
+    and ax,15
+    add ax,[wx]
+    sub ax,8
+    mov dx,ax
+    mov ax,[ch_wx]
+    mov bx,14
+    xor di,di
+    call SpawnMissile
+    jmp cfr_snd
+cfr_k1:                         ; kind 1: straight down, very fast
+    mov ax,[ch_wx]
+    mov dx,ax
+    mov bx,9
+    mov di,1
+    call SpawnMissile
+    jmp cfr_snd
+cfr_k2:                         ; kind 2: three missiles fanned out around Batman
+    mov di,2
+    mov bx,16
+    mov ax,[ch_wx]
+    mov dx,[wx]
+    sub dx,46
+    call SpawnMissile
+    mov ax,[ch_wx]
+    mov dx,[wx]
+    call SpawnMissile
+    mov ax,[ch_wx]
+    mov dx,[wx]
+    add dx,46
+    call SpawnMissile
+    jmp cfr_snd
+cfr_k3:                         ; kind 3: slow heavy missile straight at Batman
+    mov ax,[ch_wx]
+    mov dx,[wx]
+    mov bx,26
+    mov di,3
+    call SpawnMissile
+cfr_snd:
+    mov al,10                   ; launch whoosh
+    call PlaySfx
+cfr_x:
+    popa
+    ret
+ChopperFire endp
+
+; ---- generic picture from another segment: ss_seg:ss_off, ss_w x ss_h, 0 = transparent,
+;      [js_sx] = screen x of the first pixel of each row, [js_y] = top row (0..199-h), [js_flip] = 1: right to left ----
+DrawSegSpr proc near
+    pusha
+    push ds
+    push es
+    cld
+    mov si,[ss_off]
+    mov bx,[js_sx]
+    mov dx,[js_y]
+    mov di,dx
+    shl di,6
+    shl dx,8
+    add di,dx                   ; di = y*320
+    mov bp,1
+    cmp byte ptr [js_flip],0
+    je dss_go
+    mov bp,-1
+dss_go:
+    mov ax,[bufseg]
+    mov es,ax
+    mov dx,[ss_h]
+    mov ax,[ss_w]
+    mov ah,al                   ; AH = picture width (AL is the pixel)
+    mov ds,[ss_seg]             ; from here on DS = the picture
+dss_row:
+    push bx
+    push di
+    mov cl,ah
+    xor ch,ch
+dss_px:
+    lodsb
+    or al,al
+    jz dss_skip
+    cmp bx,320
+    jae dss_skip                ; off screen (also catches negative x)
+    mov es:[di+bx],al
+dss_skip:
+    add bx,bp
+    loop dss_px
+    pop di
+    pop bx
+    add di,320
+    dec dx
+    jnz dss_row
+    pop es
+    pop ds
+    popa
+    ret
+DrawSegSpr endp
+
+; ---- the Penguin on his umbrella: flying picture + shaft + spinning canopy ----
+DrawPenFly proc near
+    pusha
+    mov ax,[stseg+6]
+    mov [ss_seg],ax
+    mov word ptr [ss_w],PF_W
+    mov word ptr [ss_h],PF_H
+    mov ax,[e_tm]               ; picture changes every 4 frames (he sways and turns)
+    shr ax,2
+    xor dx,dx
+    mov bx,PF_N
+    div bx
+    mov [pf_f],dx
+    mov ax,dx
+    mov bx,PF_W*PF_H
+    mul bx
+    add ax,CAT_BYTES
+    mov [ss_off],ax
+    mov ax,[e_x]
+    sub ax,[cam_x]
+    sub ax,PF_W/2
+    mov [js_sx],ax
+    mov dx,180-PF_H
+    sub dx,[e_jy]
+    mov [js_y],dx
+    mov byte ptr [js_flip],0
+    call DrawSegSpr
+    mov bx,[pf_f]               ; grip of this picture
+    shl bx,1
+    xor ax,ax
+    mov al,[pen_grip+bx]
+    add ax,[js_sx]              ; ax = grip x on screen
+    xor cx,cx
+    mov cl,[pen_grip+bx+1]
+    add cx,[js_y]               ; cx = grip y on screen
+    mov bx,cx
+    sub bx,7                    ; shaft: 2 x 7 pixels above his hand
+    mov dx,7
+    push ax
+    push cx
+    mov cx,2
+    mov si,52
+    call ClipRect
+    pop cx
+    pop ax
+    sub ax,14                   ; canopy 29 x 11 centred 9 pixels above the hand
+    mov [js_sx],ax
+    sub cx,14
+    jns dpf_y
+    xor cx,cx
+dpf_y:
+    mov [js_y],cx
+    mov word ptr [js_w],29
+    mov word ptr [js_h],11
+    mov byte ptr [js_flip],0
+    mov byte ptr [js_flash],0
+    mov ax,[e_tm]               ; spins: another phase every frame
+    and ax,3
+    mov bx,29*11
+    mul bx
+    mov si,offset pen_can
+    add si,ax
+    call DrawJSpr
+    popa
+    ret
+DrawPenFly endp
+
+; ---- the chopper: rotor ellipse, body with two pods, muzzle flash ----
+DrawChopper proc near
+    pusha
+    cmp byte ptr [pen_on],0
+    je dch_x
+    cmp byte ptr [ch_st],0
+    je dch_x
+    cmp byte ptr [e_st],4       ; the Penguin is down: the chopper is gone
+    je dch_x
+    mov ax,[ch_n]               ; bobs a little
+    shr ax,3
+    and ax,3
+    add ax,CH_Y
+    mov [pf_f],ax               ; pf_f = chopper top row (the flying picture is not being drawn now)
+    xor si,si                   ; --- rotor ellipse (64 x 11) over the hub: rows 0..11 above and below the centre
+    mov di,61
+    test word ptr [ch_n],2
+    jz dch_rl
+    mov di,60
+dch_rl:
+    xor bx,bx
+    mov bl,[pen_rot+si]
+    xor cx,cx
+    mov cl,[pen_rot+si+1]
+    mov dx,bx
+    sub dx,cx
+    inc dx                      ; run width
+    push si
+    mov ax,[ch_x]
+    sub ax,bx                   ; left run
+    mov bx,[pf_f]
+    add bx,6
+    sub bx,si                   ; row above the centre
+    push cx
+    mov cx,dx
+    push dx
+    mov dx,1
+    push di
+    mov si,di
+    call ClipRect
+    pop di
+    pop dx
+    pop cx
+    pop si
+    ; (the other three runs)
+    push si
+    push dx
+    mov ax,[ch_x]
+    add ax,cx                   ; right run
+    mov bx,[pf_f]
+    add bx,6
+    sub bx,si
+    mov cx,dx
+    mov dx,1
+    mov si,di
+    call ClipRect
+    pop dx
+    pop si
+    push si
+    push dx
+    xor bx,bx
+    mov bl,[pen_rot+si]
+    mov ax,[ch_x]
+    sub ax,bx                   ; left run, row below
+    mov bx,[pf_f]
+    add bx,6
+    add bx,si
+    mov cx,dx
+    mov dx,1
+    mov si,di
+    call ClipRect
+    pop dx
+    pop si
+    push si
+    push dx
+    xor cx,cx
+    mov cl,[pen_rot+si+1]
+    mov ax,[ch_x]
+    add ax,cx                   ; right run, row below
+    mov bx,[pf_f]
+    add bx,6
+    add bx,si
+    mov cx,dx
+    mov dx,1
+    mov si,di
+    call ClipRect
+    pop dx
+    pop si
+    inc si
+    cmp si,12
+    jb dch_rl
+    cmp byte ptr [pen_fly],0
+    je dch_fl                   ; no PENFLY.BIN: rotor only
+    mov ax,[stseg+8]
+    mov [ss_seg],ax
+    mov word ptr [ss_off],EXTRA_BYTES
+    mov word ptr [ss_w],CH_W
+    mov word ptr [ss_h],CH_H
+    mov ax,[pf_f]
+    mov [js_y],ax
+    mov ax,[ch_x]
+    sub ax,CH_W/2
+    mov byte ptr [js_flip],0
+    cmp byte ptr [ch_dir],0
+    je dch_nf
+    add ax,CH_W-1               ; flies left: mirrored
+    mov byte ptr [js_flip],1
+dch_nf:
+    mov [js_sx],ax
+    call DrawSegSpr
+dch_fl:
+    cmp word ptr [ch_fl],0      ; muzzle flash at the pod that just fired
+    je dch_x
+    mov ax,[ch_fx]
+    sub ax,6
+    mov [js_sx],ax
+    mov ax,[ch_fy]
+    sub ax,6
+    mov [js_y],ax
+    mov word ptr [js_w],13
+    mov word ptr [js_h],13
+    mov byte ptr [js_flip],0
+    mov byte ptr [js_flash],0
+    mov si,offset pen_star
+    call DrawJSpr
+dch_x:
+    popa
+    ret
+DrawChopper endp
+
+; ---- one dome of fire on the floor: ax = radius, si = color, [ex_cx] = middle column (screen); three bands, wide at the bottom ----
+DrawDome proc near
+    pusha
+    cmp ax,1
+    jl dd_x
+    mov bp,ax                   ; bp = radius
+    mov di,ax
+    shr di,1
+    inc di                      ; di = band height
+    mov bx,178
+    sub bx,di                   ; band 1 (bottom): full width
+    mov ax,[ex_cx]
+    sub ax,bp
+    mov cx,bp
+    shl cx,1
+    mov dx,di
+    call ClipRect
+    mov bx,178
+    sub bx,di
+    sub bx,di                   ; band 2: 80% wide
+    mov cx,bp
+    shl cx,1
+    mov ax,cx
+    shl ax,2
+    xor dx,dx
+    mov cx,5
+    div cx                      ; ax = 0.8 * width
+    mov cx,ax
+    shr ax,1
+    mov dx,[ex_cx]
+    sub dx,ax
+    mov ax,dx
+    mov dx,di
+    call ClipRect
+    mov bx,178
+    sub bx,di
+    sub bx,di
+    sub bx,di                   ; band 3 (top): half wide
+    mov ax,[ex_cx]
+    mov cx,bp
+    shr cx,1
+    sub ax,cx
+    mov cx,bp
+    mov dx,di
+    call ClipRect
+dd_x:
+    popa
+    ret
+DrawDome endp
+
+; ---- the missiles: head + exhaust trail along the flight path, and the explosions on the floor ----
+DrawFlames proc near
+    pusha
+    cmp byte ptr [pen_on],0
+    je dfl_x
+    xor di,di
+dfl_n:
+    mov ax,[fl_on+di]
+    or ax,ax
+    jz dfl_s
+    cmp ax,2
+    je dfl_ex
+    xor bp,bp                   ; missile in flight: 5 pieces, k = 0 (head) .. 4 (exhaust)
+dfl_k:
+    mov ax,[fl_vx+di]
+    imul bp
+    mov bx,2
+    idiv bx                     ; vx * k / 2
+    mov cx,[fl_x+di]
+    sub cx,[cam_x]
+    sub cx,ax
+    push cx
+    mov ax,[fl_vy+di]
+    imul bp
+    mov bx,2
+    idiv bx
+    mov bx,[fl_y+di]
+    sub bx,ax
+    pop ax                      ; ax = x, bx = y
+    sub ax,2
+    sub bx,2
+    mov cx,4
+    mov dx,4
+    cmp bp,3
+    jb dfl_sz
+    mov cx,3                    ; the exhaust is thinner
+    mov dx,3
+dfl_sz:
+    cmp word ptr [fl_ty+di],3
+    jne dfl_sz2
+    inc cx                      ; the heavy missile is fatter
+    inc dx
+dfl_sz2:
+    push ax
+    xor ax,ax
+    mov si,offset mis_col
+    add si,bp
+    mov al,[si]
+    mov si,ax
+    pop ax
+    call ClipRect
+    inc bp
+    cmp bp,5
+    jb dfl_k
+    jmp dfl_s
+dfl_ex:                         ; explosion: three nested domes (red / orange / gold) that grow and shrink
+    mov ax,[fl_t+di]
+    mov bx,EXPL_LEN
+    sub bx,ax
+    cmp ax,bx
+    jbe dfl_e1
+    mov ax,bx                   ; ax = min(t, LEN-t)
+dfl_e1:
+    shl ax,1
+    add ax,3                    ; radius 3 .. 17
+    cmp word ptr [fl_ty+di],3
+    jne dfl_er
+    mov bx,ax
+    shr bx,1
+    add ax,bx                   ; heavy: 50% bigger
+dfl_er:
+    mov [ex_r],ax
+    mov ax,[fl_x+di]
+    sub ax,[cam_x]
+    mov [ex_cx],ax
+    xor bp,bp
+dfl_ek:
+    mov ax,[ex_r]
+    mov bx,3
+    sub bx,bp
+    mul bx
+    mov bx,3
+    xor dx,dx
+    div bx                      ; radius of this dome: r, 2r/3, r/3
+    xor cx,cx
+    mov si,offset exp_col
+    add si,bp
+    mov cl,[si]
+    mov si,cx
+    call DrawDome
+    inc bp
+    cmp bp,3
+    jb dfl_ek
+dfl_s:
+    add di,2
+    cmp di,MAXFL*2
+    jb dfl_n
+dfl_x:
+    popa
+    ret
+DrawFlames endp
+
 ; ---- once per frame: start the duel, run the phases, fight logic ----
 FightTick proc near
     pusha
@@ -2734,9 +4253,12 @@ ft_on:
     call PlaySfx
     jmp ft_frz
 ft_p3:
-    dec word ptr [f_timer]      ; phase 3: match over, show result, then leave
-    jnz ft_frz
-    mov byte ptr [fexit],1
+    dec word ptr [f_timer]      ; phase 3: match over, show result, then go on or leave
+    jz ft_p3b
+    jmp ft_frz
+ft_p3b:
+ft_p3x:
+    mov byte ptr [fexit],1      ; the chosen fight is over (won or lost): leave the game
     jmp ft_frz
 ft_intro:
     cmp byte ptr [sfx_pend],0
@@ -2775,7 +4297,8 @@ ft_over:
 ft_pwin:
     mov byte ptr [f_result],1
     add word ptr [score],1000
-    mov al,8                    ; VICTORY music first, YOU WIN voice after it
+ft_pw2:
+    mov al,8                    ; last enemy: VICTORY music first, YOU WIN voice after it
     call PlaySfx
     mov byte ptr [win_seq],1
     jmp ft_end
@@ -2786,6 +4309,7 @@ ft_plose:
 ft_end:
     mov byte ptr [fphase],3
     mov word ptr [f_timer],210
+ft_en:
     jmp ft_frz
 ft_fight:
     cmp word ptr [binv],0
@@ -2815,6 +4339,7 @@ ft_nf:
     jmp ft_rend
 ft_alive:
     call JokerAI
+    call PenTick                ; Penguin: chopper, fires
     call UpdateBullet           ; the Joker's shot flies / hits
     call JokerBombHits          ; his bomb blows up next to Batman
     cmp word ptr [hp],0
@@ -2864,6 +4389,8 @@ HitJoker proc near
     cmp byte ptr [e_st],5       ; dashing back: the blow misses
     je hj_x
     cmp byte ptr [e_st],6       ; in the air: the blow misses
+    je hj_x
+    cmp byte ptr [e_st],8       ; on the umbrella: the blow misses
     je hj_x
     mov bx,[e_hp]
     sub bx,ax
@@ -3035,6 +4562,8 @@ JokerAI proc near
     je ja_dodge
     cmp al,6
     je ja_jump
+    cmp al,8
+    je ja_ride
     mov ax,[wx]                 ; state 0: face Batman
     sub ax,[e_x]
     mov byte ptr [e_dir],0
@@ -3070,19 +4599,55 @@ ja_nodg:
     call JokerJump
     jmp ja_clamp
 ja_nobar:
+    cmp byte ptr [pen_on],0     ; the Penguin sometimes takes off on his umbrella
+    je ja_nopen
+    cmp word ptr [p_cd],0
+    jne ja_nopen
+    cmp word ptr [e_wait],0
+    jne ja_nopen
+    push ax
+    call Rand
+    shr ax,8
+    and ax,7
+    pop ax                      ; (flags from the AND survive: POP does not change them)
+    jnz ja_nopen
+    call PenStartRide
+    jmp ja_clamp
+ja_nopen:
     mov bl,[e_weap]             ; how close he wants to be depends on his weapon
     xor bh,bh
     shl bx,1
-    cmp ax,[wrange+bx]
+    mov dx,[wrange+bx]
+    cmp byte ptr [cat_on],0     ; her whip lash needs her closer than the bomb used to
+    je ja_wr
+    cmp byte ptr [e_weap],3
+    jne ja_wc
+    mov dx,WHIP_RANGE
+    jmp ja_wr
+ja_wc:
+    cmp byte ptr [e_weap],1     ; her claws are a close-range slash
+    jne ja_wr
+    mov dx,CLAW_RANGE
+ja_wr:
+    cmp ax,dx
     jle ja_near
     inc word ptr [e_walk]       ; too far: walk towards Batman
+    mov dx,E_SPEED
+    cmp byte ptr [cat_on],0
+    je ja_sp
+    mov dx,CAT_SPEED            ; Catwoman is quicker on her feet
+ja_sp:
+    cmp byte ptr [pen_on],0
+    je ja_ps
+    mov dx,PEN_SPEED            ; the Penguin is quicker still
+ja_ps:
     mov ax,[e_x]
     cmp byte ptr [e_dir],0
     jne ja_wl
-    add ax,E_SPEED
+    add ax,dx
     jmp ja_ws
 ja_wl:
-    sub ax,E_SPEED
+    sub ax,dx
 ja_ws:
     mov [e_x],ax
     jmp ja_clamp
@@ -3091,6 +4656,7 @@ ja_near:
     jne ja_clamp
     mov byte ptr [e_st],1       ; start the wind-up
     mov word ptr [e_tm],0
+    mov word ptr [e_burst],0    ; (bullets left over from a volley that was interrupted are dropped)
     jmp ja_clamp
 ja_wind:
     inc word ptr [e_tm]
@@ -3098,7 +4664,23 @@ ja_wind:
     xor bh,bh
     shl bx,1
     mov ax,[e_tm]
-    cmp ax,[wwind+bx]           ; each weapon has its own warning time
+    mov dx,[wwind+bx]           ; each weapon has its own warning time
+    cmp byte ptr [cat_on],0
+    je ja_cwv
+    cmp byte ptr [e_weap],3
+    jne ja_cw1
+    mov dx,WHIP_WIND            ; Catwoman's whip is quicker
+    jmp ja_cwv
+ja_cw1:
+    cmp byte ptr [e_weap],1
+    jne ja_cwv
+    mov dx,CLAW_WIND
+ja_cwv:
+    cmp byte ptr [pen_on],0     ; the Penguin winds up very fast
+    je ja_pwv
+    mov dx,PEN_WIND
+ja_pwv:
+    cmp ax,dx
     jb ja_clamp
     mov byte ptr [e_st],2
     mov word ptr [e_tm],0
@@ -3106,6 +4688,23 @@ ja_wind:
     jmp ja_clamp
 ja_strike:
     inc word ptr [e_tm]
+    cmp byte ptr [cat_on],0     ; her whip lands on the frame where the whip is fully out
+    je ja_nw
+    cmp byte ptr [e_weap],3
+    jne ja_nc
+    cmp word ptr [e_tm],WHIP_HITF
+    jne ja_nw
+    mov al,14                   ; whip crack (the sharp gunshot clip) the moment the whip is fully out
+    call PlaySfx
+    call CatWhipHit
+    jmp ja_nw
+ja_nc:
+    cmp byte ptr [e_weap],1     ; her claw slash lands on its first frame
+    jne ja_nw
+    cmp word ptr [e_tm],CLAW_HITF
+    jne ja_nw
+    call CatClawHit
+ja_nw:
     cmp word ptr [e_burst],0    ; tommy gun: the rest of the burst
     je ja_sb
     dec word ptr [e_bgap]
@@ -3118,7 +4717,23 @@ ja_sb:
     xor bh,bh
     shl bx,1
     mov ax,[e_tm]
-    cmp ax,[wstrike+bx]
+    mov dx,[wstrike+bx]
+    cmp byte ptr [cat_on],0
+    je ja_csv
+    cmp byte ptr [e_weap],3
+    jne ja_cs1
+    mov dx,WHIP_STRIKE
+    jmp ja_csv
+ja_cs1:
+    cmp byte ptr [e_weap],1
+    jne ja_csv
+    mov dx,CLAW_STRIKE
+ja_csv:
+    cmp byte ptr [pen_on],0
+    je ja_psv
+    mov dx,PEN_STRIKE
+ja_psv:
+    cmp ax,dx
     jb ja_clamp
     mov byte ptr [e_st],0
     call Rand
@@ -3133,6 +4748,21 @@ ja_cd:
     xor bh,bh
     shl bx,2
     sub ax,bx
+    cmp ax,4
+    jge ja_c4
+    mov ax,4                    ; never a negative / zero pause
+ja_c4:
+    cmp byte ptr [cat_on],0     ; Catwoman: shorter rest, so she changes weapons faster
+    je ja_cwt
+    sub ax,CAT_QUICK
+    jg ja_cwt
+    mov ax,4
+ja_cwt:
+    cmp byte ptr [pen_on],0     ; the Penguin hardly rests between attacks
+    je ja_pwt
+    and ax,7
+    add ax,3
+ja_pwt:
     mov [e_wait],ax
     call PickWeapon             ; and he may change weapon
     jmp ja_clamp
@@ -3154,6 +4784,10 @@ ja_nokb:
     jb ja_clamp
     mov byte ptr [e_st],0
     mov word ptr [e_wait],12
+    cmp byte ptr [pen_on],0
+    je ja_hw
+    mov word ptr [e_wait],4
+ja_hw:
     jmp ja_clamp
 ja_jump:                        ; state 6: jump to a new place, can not be hurt in the air
     inc word ptr [e_tm]
@@ -3180,6 +4814,89 @@ ja_jf:
     mov word ptr [e_jy],0       ; landed: back to normal, and he hits back quickly
     mov byte ptr [e_st],0
     mov word ptr [e_wait],10
+    jmp ja_clamp
+ja_ride:                        ; state 8: UMBRELLA RIDE - lift off, sweep over the arena, dive onto Batman
+    inc word ptr [e_tm]
+    mov ax,[wx]
+    sub ax,[e_x]
+    mov byte ptr [e_dir],0
+    jns ja_rf
+    mov byte ptr [e_dir],1
+ja_rf:
+    mov ax,[e_tm]
+    cmp ax,RIDE_RISE
+    ja ja_rg
+    mov bx,RIDE_ALT             ; rising: height = ALT * t / RISE
+    mul bx
+    mov bx,RIDE_RISE
+    xor dx,dx
+    div bx
+    mov [e_jy],ax
+    jmp ja_clamp
+ja_rg:
+    cmp ax,RIDE_RISE+RIDE_GLIDE
+    ja ja_rd
+    mov ax,[e_jvx]              ; gliding: sweep sideways, turn at the arena edges
+    add [e_x],ax
+    mov bx,[e_x]
+    mov cx,[fcam]
+    add cx,ARENA_L+10
+    cmp bx,cx
+    jg ja_rb1
+    cmp word ptr [e_jvx],0
+    jge ja_rb2
+    neg word ptr [e_jvx]
+    jmp ja_rb2
+ja_rb1:
+    mov cx,[fcam]
+    add cx,ARENA_R-10
+    cmp bx,cx
+    jl ja_rb2
+    cmp word ptr [e_jvx],0
+    jle ja_rb2
+    neg word ptr [e_jvx]
+ja_rb2:
+    mov ax,[e_tm]               ; bob up and down a little
+    and ax,31
+    sub ax,16
+    jns ja_rb3
+    neg ax
+ja_rb3:
+    shr ax,2
+    add ax,RIDE_ALT
+    mov [e_jy],ax
+    jmp ja_clamp
+ja_rd:
+    cmp ax,RIDE_RISE+RIDE_GLIDE+1
+    jne ja_rdv
+    mov ax,[wx]                 ; first dive frame: aim at where Batman stands now
+    sub ax,[e_x]
+    cwd
+    mov bx,DIVE_LEN
+    idiv bx
+    mov [e_jvx],ax
+    mov al,10                   ; whoosh
+    call PlaySfx
+ja_rdv:
+    mov ax,[e_jvx]
+    add [e_x],ax
+    mov ax,[e_tm]
+    sub ax,RIDE_RISE+RIDE_GLIDE
+    mov bx,DIVE_LEN
+    sub bx,ax
+    jns ja_rh
+    xor bx,bx
+ja_rh:
+    mov ax,RIDE_ALT             ; height = ALT * (DIVE-t) / DIVE
+    mul bx
+    mov bx,DIVE_LEN
+    xor dx,dx
+    div bx
+    mov [e_jy],ax
+    cmp word ptr [e_tm],RIDE_RISE+RIDE_GLIDE+DIVE_LEN
+    jb ja_clamp
+    mov word ptr [e_jy],0       ; touched down
+    call PenLand
     jmp ja_clamp
 ja_dodge:                       ; state 5: dash away from Batman, can not be hurt
     inc word ptr [e_tm]
@@ -3318,12 +5035,16 @@ JokerStrike proc near
     je jst_sg
     cmp byte ptr [e_weap],3
     je jst_bm
-    mov al,1                    ; pistol: one bullet
+    mov al,1                    ; pistol: a volley, first bullet now, four more follow (see JokerBurstShot)
     call SpawnBullet
     mov al,14                   ; PISTOL gunshot
     call PlaySfx
+    mov word ptr [e_burst],4
+    mov word ptr [e_bgap],BURST_GAP
     jmp jst_f
 jst_tm:
+    cmp byte ptr [cat_on],0     ; stage 2: Catwoman's claws are a slash, not a burst of bullets
+    jne jst_cl
     mov al,2                    ; tommy gun: first bullet now, two more follow
     call SpawnBullet
     mov al,15                   ; TOMMY GUN pop
@@ -3338,8 +5059,18 @@ jst_sg:
     call PlaySfx
     jmp jst_f
 jst_bm:
+    cmp byte ptr [cat_on],0     ; stage 2: Catwoman does not throw a bomb, she cracks her whip
+    jne jst_wh
     call SpawnJokerBomb         ; bomb: he lobs it in an arc, it lands on Batman
     mov al,11                   ; bomb throw sound
+    call PlaySfx
+    jmp jst_x
+jst_wh:
+    mov al,10                   ; whoosh as the whip leaves her hand (the hit comes at strike frame WHIP_HITF)
+    call PlaySfx
+    jmp jst_x
+jst_cl:
+    mov al,10                   ; whoosh of the claw swipe (the hit comes at strike frame CLAW_HITF)
     call PlaySfx
     jmp jst_x
 jst_f:
@@ -3352,9 +5083,17 @@ JokerStrike endp
 ; ---- tommy gun: the next bullet of the burst ----
 JokerBurstShot proc near
     push ax
-    mov al,2
+    mov al,2                    ; tommy gun bullet ...
+    cmp byte ptr [e_weap],0
+    jne jbs_t
+    mov al,1                    ; ... or the next pistol bullet of the volley
+jbs_t:
     call SpawnBullet
     mov al,15
+    cmp byte ptr [e_weap],0
+    jne jbs_s
+    mov al,14
+jbs_s:
     call PlaySfx
     mov word ptr [e_fl],FLASH_LEN
     pop ax
@@ -3518,7 +5257,13 @@ PickWeapon proc near
     xor bh,bh
     shl bx,2                    ; row of this round
     add bx,ax
+    cmp byte ptr [cat_on],0
+    jne pw_c
     mov al,[wpick+bx]
+    jmp pw_s
+pw_c:
+    mov al,[wpickc+bx]          ; Catwoman draws from her own table
+pw_s:
     mov [e_weap],al
     pop bx
     pop ax
@@ -3724,18 +5469,16 @@ xj_nhf:
     je xj_d
     cmp byte ptr [e_st],6
     je xj_j
+    cmp byte ptr [e_st],8
+    je xj_u
     test word ptr [e_walk],8    ; walking: small bob
     jz xj_go
     dec word ptr [js_y]
     jmp xj_go
 xj_w:
-    mov word ptr [js_off],-4    ; wind-up: leans back, flashes red = warning
-    test word ptr [e_tm],4
-    jz xj_wm
-    mov byte ptr [js_flash],14
-xj_wm:
-    KRECT -2,106,4,9,2          ; gold "!" over his head
-    KRECT -2,117,4,3,2
+    mov word ptr [js_off],-4    ; wind-up: leans back (no more red flash)
+    cmp byte ptr [cat_on],0     ; (Catwoman holds no bomb: her whip picture is the warning)
+    jne xj_go
     cmp byte ptr [e_weap],3     ; bomb: he holds it up in his hand
     jne xj_go
     mov ax,[jsx]
@@ -3765,10 +5508,22 @@ xj_hb:
     jmp xj_go
 xj_s:
     mov word ptr [js_off],-2    ; shot fired: small recoil
+    cmp byte ptr [cat_on],0
+    je xj_s2
+    cmp byte ptr [e_weap],1
+    jne xj_s2
+    mov word ptr [js_off],4     ; claws: she lunges toward Batman
+    jmp xj_go
+xj_s2:
     cmp byte ptr [e_weap],3
     jne xj_go
     mov word ptr [js_off],5     ; bomb thrown: he leans toward Batman
     jmp xj_go
+xj_u:                           ; umbrella ride: flying pictures + spinning umbrella (or the jump picture without PENFLY.BIN)
+    cmp byte ptr [pen_fly],0
+    je xj_j
+    call DrawPenFly
+    jmp xj_end
 xj_j:                           ; jumping: the same picture, lifted off the ground
     mov ax,180-JOK_H
     sub ax,[e_jy]
@@ -3786,12 +5541,35 @@ xj_h:
     jnz xj_go
     mov byte ptr [js_flash],1
 xj_go:
+    cmp byte ptr [cat_on],0
+    jne xj_cat
     mov word ptr [js_w],JOK_W
     mov word ptr [js_h],JOK_H
     mov si,offset jok_spr
     mov dx,JOK_ANCH             ; anchor column inside the sprite
     jmp xj_pos
+xj_cat:                         ; enemy 2: her picture instead of the Joker
+    call CatPose                ; cat_pose from e_st / e_walk
+    sub word ptr [js_y],CAT_H-JOK_H   ; her feet on the same ground line
+    mov word ptr [js_w],CAT_W
+    mov word ptr [js_h],CAT_H
+    mov dx,CAT_ANCH
+    cmp word ptr [cat_pose],8
+    jb xj_cs
+    mov word ptr [js_w],WHIP_W  ; whip pictures are wider
+    mov dx,WHIP_ANCH
+xj_cs:
+    jmp xj_pos
 xj_ko:
+    cmp byte ptr [cat_on],0
+    je xj_kj
+    mov word ptr [cat_pose],7   ; she lies on the ground
+    mov word ptr [js_y],180-CAT_H
+    mov word ptr [js_w],CAT_W
+    mov word ptr [js_h],CAT_H
+    mov dx,CAT_ANCH
+    jmp xj_pos
+xj_kj:
     mov word ptr [js_y],180-JOKO_H
     mov word ptr [js_w],JOKO_W
     mov word ptr [js_h],JOKO_H
@@ -3817,6 +5595,11 @@ xj_nf:
     sub ax,dx                   ; left edge on screen
 xj_set:
     mov [js_sx],ax
+    cmp byte ptr [cat_on],0
+    je xj_dj
+    call DrawCatSpr             ; enemy 2: no gun flash
+    jmp xj_end
+xj_dj:
     call DrawJSpr
     cmp byte ptr [e_st],2       ; firing: muzzle flash in front of the gun
     jne xj_end
@@ -4043,12 +5826,19 @@ xh_nf:
     mov word ptr [txt_col],1
     mov word ptr [txt_x],202
     mov word ptr [txt_y],29
-    mov si,offset lJoker
+    mov si,[e_name]             ; THE JOKER in stage 1, CATWOMAN in stage 2
     call DrawStr
     mov bl,[e_weap]             ; name of the weapon in his hand, under the health bar
     xor bh,bh
     shl bx,1
     mov si,[wname+bx]
+    cmp byte ptr [enemy_no],2   ; stage 2: her own attack names
+    jne xh_wn
+    mov si,[wname2+bx]
+    cmp byte ptr [enemy_sel],2  ; the Penguin was chosen: his umbrella attack names
+    jne xh_wn
+    mov si,[wname3+bx]
+xh_wn:
     mov word ptr [txt_col],2
     mov word ptr [txt_x],202
     mov word ptr [txt_y],39
@@ -4177,6 +5967,8 @@ DrawFight proc near
     pusha
     cmp byte ptr [fight_on],0
     je df_x
+    call DrawChopper            ; Penguin: chopper in the sky and fires on the floor
+    call DrawFlames
     call DrawDuelJoker
     call DrawBullet
     call DrawFightHud
@@ -5651,10 +7443,15 @@ TypeLines proc near
     mov word ptr [txt_y],158
     mov si,bx
     call TypeOne
+    cmp byte ptr [skipf],0
+    jne tl_x
+    cmp byte ptr [jumpf],0
+    jne tl_x
     mov word ptr [txt_x],94
     mov word ptr [txt_y],174
     mov si,dx
     call TypeOne
+tl_x:
     popa
     ret
 TypeLines endp
@@ -5671,20 +7468,74 @@ to_l:
     jne to_l
     call WaitVsync
     call WaitVsync
-    mov ah,1
-    int 16h
-    jz to_l
-    xor ah,ah                   ; a key was pressed: take it
-    int 16h
-    cmp ah,1
-    jne to_f
-    mov byte ptr [skipf],1
-to_f:
-    mov byte ptr [fastf],1      ; show the rest instantly
+    call PollKey                ; ENTER / ESC stop the typing at once
+    cmp byte ptr [skipf],0
+    jne to_e
+    cmp byte ptr [jumpf],0
+    jne to_e
     jmp to_l
 to_e:
     ret
 TypeOne endp
+
+; ---- read the keyboard without waiting (cutscene) ----
+; ENTER -> jumpf=1 (only while canjmp=1), ESC -> skipf=1, other keys ignored.
+; The whole key buffer is emptied, so one press can never act twice.
+PollKey proc near
+    push ax
+pk_next:
+    mov ah,1
+    int 16h
+    jz pk_x
+    xor ah,ah
+    int 16h
+    cmp ah,1                    ; ESC
+    je pk_esc
+    cmp al,13                   ; ENTER
+    jne pk_next
+    cmp byte ptr [canjmp],0
+    je pk_next
+    mov byte ptr [jumpf],1
+    jmp pk_next
+pk_esc:
+    mov byte ptr [skipf],1
+    jmp pk_next
+pk_x:
+    pop ax
+    ret
+PollKey endp
+
+; ---- throw away every waiting key press ----
+FlushKeys proc near
+    push ax
+fk_l:
+    mov ah,1
+    int 16h
+    jz fk_x
+    xor ah,ah
+    int 16h
+    jmp fk_l
+fk_x:
+    pop ax
+    ret
+FlushKeys endp
+
+; ---- pause after a finished dialogue page (ENTER / ESC end it early) ----
+PageDelay proc near
+    push cx
+    mov cx,AUTO_DELAY
+pd_l:
+    call WaitVsync
+    call PollKey
+    cmp byte ptr [skipf],0
+    jne pd_x
+    cmp byte ptr [jumpf],0
+    jne pd_x
+    loop pd_l
+pd_x:
+    pop cx
+    ret
+PageDelay endp
 
 ; ---- timed page: CX = frames (animates the static) ----
 AutoWait proc near
@@ -5695,20 +7546,16 @@ aw_l:
     call DrawStatic
 aw_ns:
     call WaitVsync
-    mov ah,1
-    int 16h
-    jz aw_nk
-    xor ah,ah
-    int 16h
-    cmp ah,1
-    jne aw_nk
-    mov byte ptr [skipf],1
-    jmp aw_x
-aw_nk:
+    call PollKey
+    cmp byte ptr [skipf],0
+    jne aw_x
+    cmp byte ptr [jumpf],0
+    jne aw_x
     loop aw_l
 aw_x:
     pop ax
     ret
 AutoWait endp
 
+    INCLUDE SELECT.INC      ; hero + enemy selection menus, Robin skin
 END start
