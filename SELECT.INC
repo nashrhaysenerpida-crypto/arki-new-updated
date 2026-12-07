@@ -15,8 +15,9 @@
 ;         ESC = back (hero menu: leave the game)
 ;
 ;  FILES  SELECT.BIN = 384 palette bytes (slots 64..191) followed by
-;         Batman 37x57, Robin 58x114, Catwoman 128x96 and Penguin 128x96 pictures.
-;         The Joker picture is his in-game sprite (jok_spr, doubled).
+;         Batman 37x57, Robin 58x114, Catwoman 128x96 and Penguin 128x96 pictures,
+;         then the Joker portrait: 48 palette bytes (slots 192..207) + 128x96.
+;         Without the portrait the Joker card falls back to his in-game sprite.
 ;         Without SELECT.BIN the menus still work (names only, Joker
 ;         picture only).
 ; ============================================================
@@ -28,7 +29,8 @@ SELBAT_OFS  EQU 0               ; Batman picture inside SELECT.BIN (after the pa
 SELROB_OFS  EQU 2109            ; Robin picture   (58 x 114, already full size)
 SELCAT_OFS  EQU 8721            ; Catwoman picture (128 x 96)
 SELPEN_OFS  EQU 21009           ; Penguin picture (128 x 96, palette slots 166..181)
-SEL_BYTES   EQU 33297           ; all pictures together
+SELJOK_OFS  EQU 33297           ; Joker portrait: 48 palette bytes (slots 192..207), then 128 x 96
+SEL_BYTES   EQU 45633           ; all pictures together (33297 + 48 + 12288)
 
 ; ---- both menus; result in [player_sel] / [enemy_sel], CF = 1 when the player left the game ----
 CharSelect proc near
@@ -70,11 +72,28 @@ SelLoad proc near
     mov ah,3Fh
     int 21h
     pop ds
+    mov si,ax                   ; bytes read (an old SELECT.BIN has no Joker portrait)
     mov ah,3Eh                  ; close
     int 21h
     mov ax,[bufseg2]
     mov [selseg],ax
     mov byte ptr [sel_ok],1
+    mov byte ptr [seljok_ok],0
+    cmp si,SEL_BYTES
+    jb sl_x
+    mov byte ptr [seljok_ok],1
+    push ds                     ; Joker portrait colors -> palbuf slots 192..207
+    push es
+    push ds
+    pop es
+    mov di,offset palbuf+192*3
+    mov si,SELJOK_OFS
+    mov cx,48
+    mov ds,ax
+    cld
+    rep movsb
+    pop es
+    pop ds
 sl_x:
     popa
     ret
@@ -366,7 +385,12 @@ sar_rob:                        ; Robin: full-size picture (58 x 114), drawn 1:1
     mov word ptr [pic_y],CARD_Y+CARD_H-114-6
     call SelBlit1
     jmp sar_x
-sar_joker:                       ; his own in-game sprite, doubled (64 x 120)
+sar_joker:
+    cmp byte ptr [seljok_ok],0  ; the new portrait (128 x 96, middle 96 columns) when SELECT.BIN has it
+    je sar_jspr
+    mov word ptr [pic_off],SELJOK_OFS+48+16
+    jmp sar_wide
+sar_jspr:                        ; fallback: his own in-game sprite, doubled (64 x 120)
     mov [pic_seg],ds
     mov word ptr [pic_off],offset jok_spr
     mov word ptr [pic_w],JOK_W

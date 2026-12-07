@@ -544,6 +544,7 @@ pic_skip   dw 0                 ; source bytes to skip after every row of SelBli
 sel_pos    db 0                 ; card being drawn
 sel_conf   db 0                 ; 1 = ENTER pressed (fast flash)
 sel_ok     db 0                 ; 1 = SELECT.BIN loaded
+seljok_ok  db 0                 ; 1 = SELECT.BIN also has the Joker portrait
 sel_cx     dw 0                 ; screen x of the card being drawn
 sel_col    dw 2                 ; highlight color of this frame
 selseg     dw 0                 ; segment of the portraits (re-uses bufseg2)
