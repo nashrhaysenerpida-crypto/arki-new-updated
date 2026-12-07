@@ -402,6 +402,24 @@ k_left   db 0
 k_right  db 0
 k_a      db 0
 k_s      db 0
+; ---- PLAYER 2 (plays the enemy): arrows + , . / ; ----
+p2_on    db 1                   ; 1 = a second human plays the enemy (F2 = back to the CPU and again)
+p2_f2    db 0                   ; F2 is still held (no flicker)
+p2_l     db 0                   ; LEFT arrow
+p2_r     db 0                   ; RIGHT arrow
+p2_u     db 0                   ; UP arrow    = jump (Penguin: umbrella ride)
+p2_d     db 0                   ; DOWN arrow  = dash back (Penguin on the umbrella: dive now)
+p2_a     db 4 dup(0)            ; the four attack keys:  ,  .  /  ;
+p2_cc    dw 0                   ; frames before the chopper may fire again (Penguin, key ;)
+P2_CD    EQU 14                 ; frames the enemy rests between two attacks when a human plays him
+P2_CHOP  EQU 40                 ; frames between two chopper salvos
+; attack key -> attack slot (0 pistol, 1 tommy gun / claws / jab, 2 shotgun / kick / blast, 3 bomb / lash / lunge, 4 chopper, 0FFh nothing)
+;           key1 key2 key3 key4
+p2_map   db 0,1,2,3             ; THE JOKER : pistol, tommy gun, shotgun, bomb
+         db 1,2,3,0FFh          ; CATWOMAN  : claws, kick, whip lash, -
+         db 1,2,3,4             ; THE PENGUIN: umbrella jab, umbrella blast, lunge, chopper salvo
+sP2tag   db "2P",0
+sCPUtag  db "CPU",0
 k_esc    db 0
 old9_off dw 0
 old9_seg dw 0
@@ -1037,6 +1055,14 @@ StartGame proc near
     mov byte ptr [k_right],0
     mov byte ptr [k_a],0
     mov byte ptr [k_s],0
+    mov byte ptr [p2_l],0
+    mov byte ptr [p2_r],0
+    mov byte ptr [p2_u],0
+    mov byte ptr [p2_d],0
+    mov word ptr [p2_a],0
+    mov word ptr [p2_a+2],0
+    mov word ptr [p2_cc],0
+    mov byte ptr [p2_f2],0
     mov byte ptr [k_esc],0
     mov byte ptr [k_j],0
     mov byte ptr [k_k],0
@@ -1398,19 +1424,19 @@ KbdISR proc far
     jz kb_set
     xor ah,ah                   ; 0 = key released
 kb_set:
-    cmp bl,4Bh
+    cmp bl,4Bh                  ; LEFT arrow  = player 2 walks left
     jne kb_1
-    mov [k_left],ah
+    mov [p2_l],ah
 kb_1:
-    cmp bl,4Dh
+    cmp bl,4Dh                  ; RIGHT arrow = player 2 walks right
     jne kb_2
-    mov [k_right],ah
+    mov [p2_r],ah
 kb_2:
-    cmp bl,1Eh
+    cmp bl,1Eh                  ; A = back
     jne kb_3
     mov [k_a],ah
 kb_3:
-    cmp bl,1Fh
+    cmp bl,1Fh                  ; S = forward
     jne kb_4
     mov [k_s],ah
 kb_4:
@@ -1422,10 +1448,19 @@ kb_5:
     jne kb_6
     mov [k_j],ah
 kb_6:
-    cmp bl,11h                  ; W = jump kick
+    cmp bl,11h                  ; W = crawl (Batman) / dive kick (Robin cannot crawl)
     jne kb_7
+    cmp byte ptr [player_sel],1
+    je kb_6r
+    mov [k_x],ah
+    jmp kb_7
+kb_6r:
     mov [k_k],ah
 kb_7:
+    cmp bl,17h                  ; I = jump kick (Batman) / dive kick (Robin)
+    jne kb_7b
+    mov [k_k],ah
+kb_7b:
     cmp bl,26h                  ; L = batarang
     jne kb_8
     mov [k_d],ah
@@ -1436,15 +1471,45 @@ kb_8:
     je kb_9
     mov [k_i],ah
 kb_9:
-    cmp bl,2Dh                  ; X = roll / crawl
-    jne kb_10
-    cmp byte ptr [player_sel],1 ; Robin does not roll / crawl: the key is ignored
-    je kb_10
-    mov [k_x],ah
-kb_10:
     cmp bl,39h                  ; SPACE = jump
-    jne kb_11
+    jne kb_10
     mov [k_sp],ah
+kb_10:
+    cmp bl,48h                  ; UP arrow    = player 2 jump / umbrella ride
+    jne kb_p1
+    mov [p2_u],ah
+kb_p1:
+    cmp bl,50h                  ; DOWN arrow  = player 2 dash back
+    jne kb_p2
+    mov [p2_d],ah
+kb_p2:
+    cmp bl,33h                  ; ,  = player 2 attack 1
+    jne kb_p3
+    mov [p2_a],ah
+kb_p3:
+    cmp bl,34h                  ; .  = player 2 attack 2
+    jne kb_p4
+    mov [p2_a+1],ah
+kb_p4:
+    cmp bl,35h                  ; /  = player 2 attack 3
+    jne kb_p5
+    mov [p2_a+2],ah
+kb_p5:
+    cmp bl,27h                  ; ;  = player 2 attack 4
+    jne kb_p6
+    mov [p2_a+3],ah
+kb_p6:
+    cmp bl,3Ch                  ; F2 = the enemy is played by a human / by the CPU
+    jne kb_11
+    or ah,ah
+    jz kb_f2u
+    cmp byte ptr [p2_f2],0
+    jne kb_11
+    mov byte ptr [p2_f2],1
+    xor byte ptr [p2_on],1
+    jmp kb_11
+kb_f2u:
+    mov byte ptr [p2_f2],0
 kb_11:
     mov al,20h                  ; end of interrupt
     out 20h,al
@@ -3620,6 +3685,8 @@ ptk_l:
     jg ptk_f
     mov byte ptr [ch_dir],0
 ptk_f:
+    cmp byte ptr [p2_on],0      ; 2 players: the chopper fires only when player 2 presses ;
+    jne ptk_fl
     dec word ptr [ch_fire]
     jnz ptk_fl
     mov word ptr [ch_fire],CH_RATE
@@ -4551,6 +4618,10 @@ BombHits endp
 ;      he also dashes back (state 5) when Batman swings at him from close up
 JokerAI proc near
     pusha
+    cmp word ptr [p2_cc],0      ; chopper cool-down of player 2
+    je ja_cc
+    dec word ptr [p2_cc]
+ja_cc:
     mov al,[e_st]
     cmp al,1
     je ja_wind
@@ -4564,6 +4635,11 @@ JokerAI proc near
     je ja_jump
     cmp al,8
     je ja_ride
+    cmp byte ptr [p2_on],0      ; a human plays the enemy: keys instead of the brain
+    je ja_cpu
+    call P2Control
+    jmp ja_clamp
+ja_cpu:
     mov ax,[wx]                 ; state 0: face Batman
     sub ax,[e_x]
     mov byte ptr [e_dir],0
@@ -4736,6 +4812,11 @@ ja_psv:
     cmp ax,dx
     jb ja_clamp
     mov byte ptr [e_st],0
+    cmp byte ptr [p2_on],0      ; human: short fixed rest, the weapon is chosen with the keys
+    je ja_cpu2
+    mov word ptr [e_wait],P2_CD
+    jmp ja_clamp
+ja_cpu2:
     call Rand
     shr ax,8
     and ax,31
@@ -4836,6 +4917,10 @@ ja_rf:
 ja_rg:
     cmp ax,RIDE_RISE+RIDE_GLIDE
     ja ja_rd
+    cmp byte ptr [p2_on],0      ; human: steer the umbrella with the arrows, DOWN = dive now
+    je ja_rg0
+    call P2Steer
+ja_rg0:
     mov ax,[e_jvx]              ; gliding: sweep sideways, turn at the arena edges
     add [e_x],ax
     mov bx,[e_x]
@@ -4932,6 +5017,143 @@ ja_c2:
     popa
     ret
 JokerAI endp
+
+; ---- PLAYER 2: the enemy is free to act (state 0): keys instead of the brain ----
+;      LEFT / RIGHT walk, UP jump (Penguin: umbrella ride), DOWN dash back,
+;      , . / ;  the four attacks (see p2_map), the wind-up and the strike then run as usual
+P2Control proc near
+    push ax
+    push bx
+    push dx
+    push si
+    mov ax,[wx]                 ; always face Batman
+    sub ax,[e_x]
+    mov byte ptr [e_dir],0
+    or ax,ax
+    jns p2c_f
+    mov byte ptr [e_dir],1
+p2c_f:
+    cmp byte ptr [p2_d],0       ; ---- DOWN: dash back (nothing can hurt him meanwhile) ----
+    je p2c_nd
+    cmp word ptr [e_dcd],0
+    jne p2c_nd
+    mov byte ptr [e_st],5
+    mov word ptr [e_tm],0
+    jmp p2c_x
+p2c_nd:
+    cmp byte ptr [p2_u],0       ; ---- UP: jump / umbrella ride ----
+    je p2c_nu
+    cmp byte ptr [pen_on],0
+    jne p2c_ride
+    cmp word ptr [e_dcd],0
+    jne p2c_nu
+    xor bx,bx                   ; sideways speed from the arrows (none = straight up)
+    cmp byte ptr [p2_l],0
+    je p2c_j1
+    sub bx,JD_SPD
+p2c_j1:
+    cmp byte ptr [p2_r],0
+    je p2c_j2
+    add bx,JD_SPD
+p2c_j2:
+    mov [e_jvx],bx
+    mov word ptr [e_jy],0
+    mov byte ptr [e_st],6
+    mov word ptr [e_tm],0
+    mov word ptr [e_dcd],JD_CD
+    jmp p2c_x
+p2c_ride:
+    cmp word ptr [p_cd],0
+    jne p2c_nu
+    call PenStartRide
+    jmp p2c_x
+p2c_nu:
+    cmp word ptr [e_wait],0     ; ---- , . / ; : attacks (only when he has rested) ----
+    jne p2c_walk
+    mov bl,[enemy_sel]
+    xor bh,bh
+    shl bx,2                    ; row of this enemy in p2_map
+    xor si,si
+p2c_al:
+    cmp byte ptr [p2_a+si],0
+    je p2c_an
+    mov al,[p2_map+bx+si]
+    cmp al,0FFh
+    je p2c_an
+    cmp al,4
+    je p2c_chop
+    mov [e_weap],al             ; the weapon of this key
+    mov byte ptr [e_st],1       ; wind-up, then the strike
+    mov word ptr [e_tm],0
+    mov word ptr [e_burst],0
+    jmp p2c_x
+p2c_an:
+    inc si
+    cmp si,4
+    jb p2c_al
+p2c_walk:
+    mov dx,E_SPEED              ; ---- LEFT / RIGHT: walk ----
+    cmp byte ptr [cat_on],0
+    je p2c_w1
+    mov dx,CAT_SPEED
+p2c_w1:
+    cmp byte ptr [pen_on],0
+    je p2c_w2
+    mov dx,PEN_SPEED
+p2c_w2:
+    mov ax,[e_x]
+    cmp byte ptr [p2_l],0
+    je p2c_w3
+    sub ax,dx
+    inc word ptr [e_walk]
+p2c_w3:
+    cmp byte ptr [p2_r],0
+    je p2c_w4
+    add ax,dx
+    inc word ptr [e_walk]
+p2c_w4:
+    mov [e_x],ax
+    jmp p2c_x
+p2c_chop:                       ; the Penguin calls the chopper: one salvo (he can keep walking)
+    cmp byte ptr [pen_on],0
+    je p2c_walk
+    cmp byte ptr [ch_st],0
+    je p2c_walk                 ; the chopper is not over the arena yet
+    cmp word ptr [p2_cc],0
+    jne p2c_walk
+    mov word ptr [p2_cc],P2_CHOP
+    call ChopperFire
+    jmp p2c_walk
+p2c_x:
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+P2Control endp
+
+; ---- PLAYER 2 on the umbrella: LEFT / RIGHT steer, DOWN = dive onto Batman now ----
+P2Steer proc near
+    push ax
+    xor ax,ax
+    cmp byte ptr [p2_l],0
+    je p2s_a
+    sub ax,PEN_SPEED+1
+p2s_a:
+    cmp byte ptr [p2_r],0
+    je p2s_b
+    add ax,PEN_SPEED+1
+p2s_b:
+    mov [e_jvx],ax
+    cmp byte ptr [p2_d],0
+    je p2s_x
+    cmp word ptr [e_tm],RIDE_RISE+RIDE_GLIDE
+    jae p2s_x
+    mov word ptr [e_tm],RIDE_RISE+RIDE_GLIDE    ; next frame the dive starts
+p2s_x:
+    pop ax
+    ret
+P2Steer endp
 
 ; ---- dice for a dodge jump: carry set = he jumps (NORMAL: 1 chance in 2, HARD: 3 in 4) ----
 DodgeRoll proc near
@@ -5842,6 +6064,15 @@ xh_wn:
     mov word ptr [txt_col],2
     mov word ptr [txt_x],202
     mov word ptr [txt_y],39
+    call DrawStr
+    mov si,offset sCPUtag       ; who plays the enemy: CPU or 2P (F2 switches)
+    cmp byte ptr [p2_on],0
+    je xh_tag
+    mov si,offset sP2tag
+xh_tag:
+    mov word ptr [txt_col],13
+    mov word ptr [txt_x],202
+    mov word ptr [txt_y],49
     call DrawStr
     xor si,si                   ; Joker round marks
     cmp byte ptr [ewins],1
